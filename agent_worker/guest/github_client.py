@@ -52,6 +52,12 @@ class RateLimitError(RuntimeError):
     """No API calls may be made before the client's retry_at epoch."""
 
 
+class GitHubHTTPError(RuntimeError):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 def snapshot(value: Any) -> dict[str, Any]:
     from github.GithubObject import GithubObject
 
@@ -119,8 +125,8 @@ class GitHub:
             # Identify the logical operation, excluding query strings, request
             # bodies and headers, which can contain task data or credentials.
             operation = urlsplit(path).path
-            raise RuntimeError(
-                f"GitHub operation {method} /{operation} failed (HTTP {error.status}); check token permissions and repository settings"
+            raise GitHubHTTPError(
+                error.status, f"GitHub operation {method} /{operation} failed (HTTP {error.status}); check token permissions and repository settings"
             ) from None
         except RequestException:
             raise RuntimeError("GitHub API connection failed; check connectivity and retry") from None
@@ -145,6 +151,24 @@ class GitHub:
             raise ValueError("Unsupported GitHub workflow operation")
         tail = parts[3:]
         repo = self.client.get_repo("/".join(parts[1:3]))
+        if tail == ["codeowners", "errors"] and method == "GET":
+            # PyGithub has no high-level method for this endpoint.
+            _, diagnostics = repo.requester.requestJsonAndCheck("GET", f"{repo.url}/codeowners/errors", parameters=query)
+            return diagnostics
+        if tail[:1] == ["owner-tree"] and method == "GET":
+            tree_sha = tail[1] if len(tail) == 2 else repo.get_commit(query["ref"]).commit.tree.sha
+            return snapshot(repo.get_git_tree(tree_sha))
+        if tail[:1] == ["owner-blob"] and method == "GET":
+            return snapshot(repo.get_git_blob(tail[1]))
+        if tail[:1] == ["owner-team-members"] and method == "GET" and pages:
+            if len(tail) != 3 or tail[1].lower() != parts[1].lower():
+                raise RuntimeError("CODEOWNERS teams must belong to the repository organization")
+            organization = self.client.get_organization(parts[1])
+            team = organization.get_team_by_slug(tail[2])
+            permission = team.get_repo_permission(repo)
+            if team.privacy != "closed" or not permission or not permission.push:
+                raise RuntimeError(f"CODEOWNERS team @{tail[1]}/{tail[2]} must be visible and have Write access")
+            return [snapshot(member) for member in team.get_members(role="all")]
         if not tail and method == "GET":
             return snapshot(repo)
         if tail[:1] == ["collaborators"]:

@@ -144,3 +144,25 @@ automatically.
 The root ``logging.yaml`` follows the template's console/file logging layout;
 console output goes to stderr so machine-readable quota output stays valid JSON.
 The package includes a fallback logging configuration for installed use.
+
+GitHub authorization and review
+-------------------------------
+
+In repositories registered with ``agent_worker github add``, grant collaborators
+Write access or higher from the repository's **Settings → Collaborators** or
+**Collaborators and teams** page. They can create issues, answer clarification
+questions, and provide PR feedback. Assign the issue to the developer account
+to queue implementation. GitHub permissions take effect without restarting the
+worker.
+
+Use ``--manager`` to configure the primary manager for host-side administration
+and fallback review. An optional CODEOWNERS rule such as
+``* @primary-manager @additional-manager`` lets both users approve covered
+changes. The primary manager must own every path, and the developer account
+must never be a code owner. Run ``agent_worker github check`` to verify repository
+protection and ownership.
+
+The worker requests the original issue author if they still have Write access
+or higher and own every changed path. Otherwise it requests the primary manager.
+GitHub determines whose approval satisfies the protected branch's code owner
+requirement.

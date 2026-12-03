@@ -262,7 +262,7 @@ def github_lines() -> list[tuple[str, int]]:
         if phase != "stopped" and time.time() - state.get("heartbeat", 0) > 30:
             phase = "unavailable"
         jobs = state.get("jobs", [])
-        counts = {name: sum(job["state"] == name for job in jobs) for name in ("queued", "waiting", "review", "failed")}
+        counts = {name: sum(job["state"] == name for job in jobs) for name in ("queued", "waiting", "review", "failed", "blocked")}
         lines = [(f"GITHUB | {phase}", CYAN)]
         if (path.parent / "poll-request").exists():
             lines.append(("Manual poll queued", YELLOW))
@@ -273,6 +273,13 @@ def github_lines() -> list[tuple[str, int]]:
         lines.extend(
             (f"Next {'review PR' if job.get('kind') == 'review' else 'issue'}: {job['repo']}#{job['issue']}", MUTED) for job in jobs if job["state"] == "queued"
         )
+        lines.extend(
+            (f"Review requested from @{job['reviewer']}: {job['repo']}#{job['issue']}", MUTED)
+            for job in jobs
+            if job["state"] == "review" and job.get("reviewer")
+        )
+        lines.extend((f"Authorization blocked: {job['repo']}#{job['issue']}", YELLOW) for job in jobs if job["state"] == "blocked")
+        lines.extend((f"Pre-upgrade work held: {job['repo']}#{job['issue']}", YELLOW) for job in jobs if job["state"] == "legacy_hold")
         lines.extend((error, YELLOW) for error in state.get("errors", {}).values())
         return lines
     except (OSError, ValueError, KeyError, TypeError):

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import io
 import json
 import shlex
@@ -11,6 +10,7 @@ from typing import Any
 from urllib.parse import quote
 
 from agent_worker.guest.github_client import GitHub, RateLimitError, prompt_token, save_token
+from agent_worker.guest.github_owners import CodeOwners, read_owners
 from agent_worker.guest.github_workflow import validate_identity, validate_repo
 from agent_worker.vm import GUEST_DIR, VM
 
@@ -29,13 +29,14 @@ def protection_problems(protection: dict[str, Any], owners: str, manager: str) -
     for field in ("allow_force_pushes", "allow_deletions"):
         if (protection.get(field) or {}).get("enabled"):
             problems.append(f"disable {field}")
-    rules = [line.split("#", 1)[0].split() for line in owners.splitlines() if line.split("#", 1)[0].strip()]
-    if not rules or [part.lower() for part in rules[-1]] != ["*", "@" + manager.lower()]:
-        problems.append(f"end the effective CODEOWNERS file with '* @{manager}' (sole owner for every file)")
+    try:
+        CodeOwners(owners).primary_coverage(manager)
+    except RuntimeError as error:
+        problems.append(str(error))
     return problems
 
 
-def check_repository(github: GitHub, repo: str, manager: str) -> dict[str, Any]:
+def check_repository(github: GitHub, repo: str, manager: str, developer: str) -> dict[str, Any]:
     """Fail closed when protection cannot be verified. No settings are modified."""
     try:
         metadata: dict[str, Any] = github.api(f"repos/{repo}")
@@ -49,14 +50,6 @@ def check_repository(github: GitHub, repo: str, manager: str) -> dict[str, Any]:
         ) from error
     if metadata.get("archived") or metadata.get("disabled"):
         raise RuntimeError(f"{repo}: repository is archived or disabled")
-    try:
-        permission = github.api(f"repos/{repo}/collaborators/{manager}/permission")["permission"]
-    except RateLimitError:
-        raise
-    except RuntimeError as error:
-        raise RuntimeError(f"Host could not verify @{manager}'s access to {repo}; check host token repository/Metadata access. " + str(error)) from error
-    if permission not in ("admin", "write", "maintain"):
-        raise RuntimeError(f"{repo}: manager needs write permission to be a code owner")
     try:
         branch_info = {item["name"]: item for item in github.items(f"repos/{repo}/branches")}
     except RateLimitError:
@@ -73,7 +66,7 @@ def check_repository(github: GitHub, repo: str, manager: str) -> dict[str, Any]:
                 f"Create a classic branch protection rule for '{branch}' at https://github.com/{repo}/settings/branches "
                 f"requiring pull requests, code owner approval and stale approval dismissal; "
                 f"disable force pushes/deletions. "
-                f"The effective CODEOWNERS file must end with '* @{manager}'. "
+                f"The effective CODEOWNERS file must cover every path and include @{manager}. "
                 "The host check verifies policy; it does not create protection rules."
             )
         try:
@@ -88,23 +81,20 @@ def check_repository(github: GitHub, repo: str, manager: str) -> dict[str, Any]:
                 "ruleset-only protection is not supported by this verifier. "
                 "Authenticate a token on the host as the configured project manager with permission to read branch protection. " + str(error)
             ) from error
-        # GitHub's contents API returns 404 for absent CODEOWNERS; distinguish that
-        # from permission/network failures rather than silently skipping them.
-        owners = ""
-        for path in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"):
-            try:
-                content = github.api(f"repos/{repo}/contents/{path}?ref={ref}")
-            except RateLimitError:
-                raise
-            except RuntimeError as error:
-                if "HTTP 404" in str(error):
-                    continue
-                raise
-            owners = base64.b64decode(content["content"]).decode("utf-8")
-            break
-        problems = protection_problems(protection, owners, manager)
-        if problems:
-            raise RuntimeError(f"{repo}:{branch}: " + "; ".join(problems))
+        try:
+            owners = read_owners(github, repo, branch)
+            problems = protection_problems(protection, owners, manager)
+            if problems:
+                raise RuntimeError("; ".join(problems))
+            CodeOwners(owners).verify(github, repo, manager, developer)
+            errors = github.api(f"repos/{repo}/codeowners/errors?ref={ref}")["errors"]
+            if errors:
+                first = errors[0]
+                raise RuntimeError(f"GitHub reports {first['kind']} in {first['path']} at line {first['line']}; correct the effective CODEOWNERS file")
+        except RateLimitError:
+            raise
+        except (RuntimeError, ValueError, KeyError) as error:
+            raise RuntimeError(f"{repo}:{branch}: protection or CODEOWNERS verification failed: {error}") from error
     return metadata
 
 
@@ -115,7 +105,7 @@ class GitHubWorkflow:
     def upload(self) -> None:
         payload = io.BytesIO()
         with tarfile.open(fileobj=payload, mode="w") as archive:
-            for name in ("github_workflow.py", "github_client.py", "git_credential.py", "github_review.py"):
+            for name in ("github_workflow.py", "github_client.py", "github_owners.py", "git_credential.py", "github_review.py"):
                 archive.add(GUEST_DIR / name, arcname=name)
         self.vm.ssh(
             'umask 077; mkdir -p "$HOME/.local/lib/agent-worker" && tar -xf - -C "$HOME/.local/lib/agent-worker" '
@@ -147,7 +137,7 @@ class GitHubWorkflow:
         github = GitHub()
         self.authenticate_manager(github, config)
         for repository in config["repositories"]:
-            check_repository(github, repository, config["manager"])
+            check_repository(github, repository, config["manager"], config["developer"])
             print(f"{repository}: full protection policy verified on the host")
 
     def configure(self, developer: str, manager: str, interval: int) -> None:
@@ -186,7 +176,7 @@ class GitHubWorkflow:
             raise ValueError("--developer must match the configured machine account")
         github = GitHub()
         self.authenticate_manager(github, config)
-        check_repository(github, repository, config["manager"])
+        check_repository(github, repository, config["manager"], config["developer"])
         print(f"{repository}: full protection policy verified on the host")
         if invite:
             github.api(f"repos/{repository}/collaborators/{developer}", "PUT", {"permission": "push"})

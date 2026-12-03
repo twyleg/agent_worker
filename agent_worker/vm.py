@@ -162,6 +162,7 @@ class VM:
                 "configure_codex.py",
                 "github_workflow.py",
                 "github_client.py",
+                "github_owners.py",
                 "git_credential.py",
                 "github_review.py",
             ):

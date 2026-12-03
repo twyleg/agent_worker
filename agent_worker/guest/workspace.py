@@ -35,7 +35,10 @@ def run(*args: str, capture: bool = False, check: bool = True) -> subprocess.Com
 
 def dashboard_version(helpers: Path) -> str:
     return hashlib.sha256(
-        b"".join((helpers / name).read_bytes() for name in ("dashboard.py", "codex_usage.py", "github_workflow.py", "github_client.py", "github_review.py"))
+        b"".join(
+            (helpers / name).read_bytes()
+            for name in ("dashboard.py", "codex_usage.py", "github_workflow.py", "github_client.py", "github_review.py", "github_owners.py")
+        )
     ).hexdigest()
 
 

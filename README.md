@@ -134,16 +134,16 @@ Shutdown requests a graceful power-off and preserves the VM and disk. Check
 ## GitHub workflow
 
 The GitHub workflow adds a second, opt-in workflow alongside the local workflow.
-You are the project manager and use your personal GitHub account. The developer
-uses a separate machine account authenticated **inside the VM**. Issues and PRs
-hold the conversation and development history; you review and merge the work.
+The primary manager uses their GitHub account on the host. The developer uses a
+separate machine account authenticated **inside the VM**. Issues and PRs hold the
+conversation and development history.
 
-The Python worker uses PyGithub and polls registered repositories every 60 seconds,
-queues open issues assigned to the developer, and runs one unattended `codex exec`
-turn at a time. Polling and queue management do not use AI. Manager replies on an
-issue, PR comments, inline review comments and submitted “Request changes” reviews
-queue another turn. Own replies and comments from other accounts do not trigger
-work. Approval alone does not trigger a turn.
+The Python worker uses PyGithub and polls registered repositories every 60 seconds.
+It queues open issues created by users with effective Write access or higher
+and assigned to the developer. It runs one unattended `codex exec` turn at a time.
+Authorized issue replies, PR comments, published inline review comments, and
+submitted change requests can queue another turn. Approvals alone and the
+developer's own feedback do not trigger work.
 
 ### Set up the accounts and repository
 
@@ -155,7 +155,7 @@ push operations.
 
 Create two personal access tokens, each under its own account:
 
-- **Host / project manager:** a fine-grained token limited to the selected
+- **Host / primary manager:** a fine-grained token limited to the selected
   repositories, with Administration **read** for protection checks, Contents
   **read** for CODEOWNERS and branches, and Metadata read. Inviting collaborators
   with `--invite` additionally needs Administration **write** on the host token;
@@ -208,17 +208,58 @@ configuration. Existing `gh` credentials are not imported.
 
 Add the developer as a write collaborator in GitHub's Settings → Collaborators,
 or use `--invite` below. The developer must have write access, not administrator
-access. In each repository, put this as the **last noncomment rule** in the
-CODEOWNERS file on the default branch and any existing `main`/`master` branches:
+access. In each repository, provide a catch-all CODEOWNERS rule on the default branch and
+any existing `main` or `master` branch:
 
 ```text
-* @YOUR_USERNAME
+* @primary-manager
 ```
 
-GitHub checks `.github/CODEOWNERS`, then `CODEOWNERS`, then `docs/CODEOWNERS`, using
-only the first file found. Keeping the manager as the sole owner in the final
-catch-all rule makes approval by that specific person mandatory for every file.
-The manager needs write permission. Commit this setup yourself before onboarding.
+GitHub uses the first file it finds in this order: `.github/CODEOWNERS`,
+`CODEOWNERS`, `docs/CODEOWNERS`. The last matching rule controls each path.
+Every rule that can override the catch-all must retain the primary manager as an
+eligible fallback owner. The developer account must never own any path, including
+through a team. Listed users need Write access or higher. Teams must be visible,
+have Write access, and have memberships the host can verify. If team metadata is
+unavailable, check the host token's organization Members read permission.
+Save these settings in GitHub before registering the repository.
+
+### Authorize additional managers and code owners
+
+1. Open the repository on GitHub.
+2. Go to **Settings → Collaborators** or **Collaborators and teams**.
+3. Grant the user **Write** access or higher. GitHub also counts effective access
+   inherited through teams and the organization.
+4. The user can now create assigned tasks and give instructions through issues,
+   PR comments, and submitted review feedback. No extra worker configuration or
+   token is needed. Assign implementation issues to the developer account.
+
+You can also let a manager approve agent-created PRs by adding them to the
+effective CODEOWNERS rules. For example:
+
+```text
+* @primary-manager @additional-manager
+```
+
+Both users can instruct the agent while they have Write access or higher, and
+both can approve changes covered by this rule. The worker explicitly requests the
+original issue author if they are an eligible owner of every changed path.
+Otherwise it requests the primary manager. GitHub's native rules govern approval,
+so another eligible code owner can approve in place of the requested reviewer.
+GitHub may also automatically request code owners.
+
+Repository permissions are checked every poll and again before work starts and
+before results are published. Reducing a user's access below Write removes their
+ability to instruct the agent. In-flight work based on revoked instructions is
+blocked and kept in its checkout. CODEOWNERS changes apply when the worker next
+requests review, including after follow-up work. Run `agent_worker github check`
+after changing branch protection or CODEOWNERS. Existing installed queues and
+review requests are kept during upgrades.
+
+The guest uses GitHub's collaborator permission endpoint with the developer
+token. Fine-grained tokens, where supported, need Metadata read for that endpoint. The guest also needs Contents read to resolve the PR
+base branch's CODEOWNERS file. Host registration still verifies full branch protection with the primary
+manager's credential.
 
 For the default branch and any existing `main`/`master`, configure **classic branch
 protection** in GitHub's Settings → Branches:
@@ -281,17 +322,19 @@ list, queue, checkouts and completed task results are preserved.
 Create an issue and assign it to the machine account. The worker clones into a
 separate guest directory, `~/workspace-github/OWNER/REPO/issue-N`, and works on
 `agent-worker/issue-N`. These checkouts are independent of host-mounted projects.
-If clarification is needed, it posts a question on the issue and waits for your
-reply. Otherwise it commits and pushes the feature branch, opens a PR linked with
-`Closes #N`, requests you as reviewer, and links the PR from the issue.
+If clarification is needed, the worker posts a question on the issue. Any
+authorized manager can answer it. Otherwise the worker commits and pushes the
+feature branch, opens a PR linked with `Closes #N`, requests the eligible issue
+author or primary manager for review, and links the PR from the issue.
 
 Reply on the issue or PR, add inline review comments, or submit a review requesting
 changes to queue follow-up work on the same branch and PR. A published inline
 comment alone is sufficient; a “Request changes” review is not required. Pending
 review comments are private to their author: finish with **Submit review** (using
 Comment or Request changes) before expecting the machine account to see them.
-Poll logs report PR discussion, inline comment and submitted-review counts,
-including the number of inline comments from the configured manager. After approval, merge the PR yourself.
+Poll logs report PR discussion, inline comment and submitted-review counts.
+They also record authorized feedback authors and reviewer selection. After GitHub
+records the required approval, merge the PR yourself.
 The worker never merges PRs or directly pushes to the default branch.
 
 ### Request a code review
@@ -343,7 +386,7 @@ are separate API operations, so these checks cannot eliminate every concurrent
 change between the final check and publication; GitHub enforces branch protection.
 
 The workspace's top-right dashboard shows GitHub activity, queued issues, questions
-waiting for your answer, PRs awaiting review and failures alongside system and
+waiting for an authorized reply, explicitly requested reviewers and failures alongside system and
 Codex usage. The queue summary stays near the top in compact panes; use Up/Down
 or j/k in the dashboard for longer lists. Reconnect with `vm connect` to upload
 updated helpers. Reconnecting automatically reloads a recognized dashboard pane
@@ -385,7 +428,10 @@ Stop the service before changing configuration, registering/removing repositorie
 retrying jobs, or running the worker in the foreground. `github start` enables it
 at subsequent VM boots; `github stop` disables that startup. Shutdown of the VM
 also stops work. Interrupted tasks are requeued at startup, with checkouts and
-completed Codex results retained. Failed tasks stay failed until explicitly retried
+completed Codex results retained. An unpublished run from an older worker may
+be held because its prompt could contain unfiltered feedback. To restart such a
+task safely, stop the worker, move the held run directory and issue checkout
+aside to preserve them, and use `github retry JOB_ID`. Failed tasks stay failed until explicitly retried
 or new manager feedback queues an updated task; publication retries reuse the
 completed result and existing PR. Replies have persistent markers to prevent
 repeat comments after a lost response. Git pushes are fast-forward only; divergent
@@ -447,7 +493,7 @@ tasks:
 agent_worker github restart-service
 ```
 
-Repository allowlisting, manager-only follow-up triggers and GitHub protection
+Repository allowlisting, repository permission checks and GitHub protection
 provide the workflow boundaries. Codex retains the VM's existing full-access mode;
 this is not an isolation boundary between jobs or from other VM credentials.
 Model selection through labels and GitHub webhooks are left for a later version.
