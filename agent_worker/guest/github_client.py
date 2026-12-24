@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import getpass
+import json
+import re
 import os
 import sys
 import tempfile
@@ -76,6 +78,8 @@ class GitHub:
         self.retry_at = 0.0
         self.rate_limits: dict[str, int] | None = None
         self.backoff = 0
+        self._discovery_cache: dict[tuple[str, tuple[tuple[str, str], ...], int], tuple[list[dict[str, Any]], str | None, int | None]] = {}
+        self.not_modified = 0
 
     def api(self, path: str, method: str = "GET", body: Any = None, pages: bool = False) -> Any:
         from github import GithubException, RateLimitExceededException
@@ -132,12 +136,67 @@ class GitHub:
         """Fetch all assigned open issues, including every page, as snapshots."""
         return self.items("issues?filter=assigned&state=open")
 
+    def _conditional_pages(self, path: str, parameters: dict[str, str]) -> list[dict[str, Any]]:
+        """Fetch every page, replacing the cache only after the whole list succeeds."""
+        from github import GithubException
+
+        base = tuple(sorted(parameters.items()))
+        page = 1
+        seen: set[int] = set()
+        staged: dict[tuple[str, tuple[tuple[str, str], ...], int], tuple[list[dict[str, Any]], str | None, int | None]] = {}
+        result: list[dict[str, Any]] = []
+        while page is not None:
+            if page in seen:
+                raise RuntimeError("GitHub returned a cyclic pagination link")
+            seen.add(page)
+            key = (path, base, page)
+            cached = self._discovery_cache.get(key)
+            headers = {"If-None-Match": cached[1]} if cached and cached[1] else {}
+            status, response_headers, raw = self.client.requester.requestJson(
+                "GET", path, parameters=dict(parameters, page=str(page)), headers=headers
+            )
+            response_headers = {str(k).lower(): v for k, v in response_headers.items()}
+            if status == 304:
+                if cached is None:
+                    raise RuntimeError("GitHub returned 304 without a cached page")
+                entries, etag, next_page = cached
+                self.not_modified += 1
+            elif status == 200:
+                entries = json.loads(raw)
+                if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+                    raise RuntimeError("GitHub returned an incomplete discovery page")
+                etag = response_headers.get("etag")
+                next_page = None
+                for link in response_headers.get("link", "").split(","):
+                    match = re.match(r'\s*<([^>]+)>\s*;\s*rel="next"', link)
+                    if not match and re.search(r'rel\s*=\s*"?next', link):
+                        raise RuntimeError("GitHub returned an invalid pagination link")
+                    if match:
+                        query = parse_qs(urlsplit(match.group(1)).query)
+                        try:
+                            next_page = int(query["page"][0])
+                            if next_page <= 0:
+                                raise ValueError
+                        except (KeyError, ValueError, IndexError):
+                            raise RuntimeError("GitHub returned an invalid pagination link") from None
+            else:
+                try:
+                    data = json.loads(raw)
+                except (ValueError, TypeError):
+                    data = {}
+                raise GithubException(status, data, response_headers)
+            staged[key] = (entries, etag, next_page)
+            result.extend(entries)
+            page = next_page
+        self._discovery_cache.update(staged)
+        return result
+
     def _api(self, path: str, method: str, body: dict[str, Any], pages: bool) -> Any:
         parsed = urlsplit(path)
         parts = parsed.path.split("/")
         query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
         if parts == ["issues"] and method == "GET" and pages:
-            return [snapshot(issue) for issue in self.client.get_user().get_issues(filter="assigned", state="open")]
+            return self._conditional_pages("/issues", {"filter": "assigned", "state": "open", "per_page": "100"})
         if path == "user" and method == "GET":
             return self.client.get_user().raw_data
         if parts[:2] == ["user", "repository_invitations"]:

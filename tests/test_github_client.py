@@ -419,3 +419,30 @@ def test_sdk_review_requests_timeline_files_and_commit_pinned_review(api_server:
         assert payload == {"commit_id": "a" * 40, "body": "Review summary", "event": "COMMENT", "comments": [comment]}
     finally:
         github.client.close()
+
+
+def test_conditional_discovery_caches_each_page_only_after_success() -> None:
+    github = client.GitHub("test-token-sensitive")
+    requester = Mock()
+    github.client = Mock(requester=requester)
+    params = {"filter": "assigned", "state": "open", "per_page": "100"}
+    requester.requestJson.side_effect = [
+        (200, {"etag": '"a"', "link": '<https://api.github.com/issues?page=2>; rel="next"'}, '[{"number": 1}]'),
+        (200, {"etag": '"b"'}, '[{"number": 2}]'),
+        (304, {}, ''),
+        (200, {"etag": '"c"'}, '[{"number": 3}]'),
+        (200, {"etag": '"d"', "link": '<https://api.github.com/issues?page=2>; rel="next"'}, '[{"number": 4}]'),
+        (500, {}, '{"message": "failed"}'),
+        (304, {}, ''),
+        (304, {}, ''),
+    ]
+    assert [x["number"] for x in github._conditional_pages("/issues", params)] == [1, 2]
+    assert [x["number"] for x in github._conditional_pages("/issues", params)] == [1, 3]
+    assert requester.requestJson.call_args_list[2].kwargs["headers"] == {"If-None-Match": '"a"'}
+    assert requester.requestJson.call_args_list[3].kwargs["headers"] == {"If-None-Match": '"b"'}
+    from github import GithubException
+    with pytest.raises(GithubException):
+        github._conditional_pages("/issues", params)
+    assert [x["number"] for x in github._conditional_pages("/issues", params)] == [1, 3]
+    assert requester.requestJson.call_args_list[6].kwargs["headers"] == {"If-None-Match": '"a"'}
+    assert requester.requestJson.call_args_list[7].kwargs["headers"] == {"If-None-Match": '"c"'}
