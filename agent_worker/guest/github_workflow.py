@@ -410,11 +410,33 @@ class Worker:
                 "No repositories registered. Adding a GitHub collaborator does not register a project; run 'agent_worker github add OWNER/REPO' on the host"
             )
         authenticate(self.github, self.config)
+        # Fetch the complete global list before changing any queued jobs.  A
+        # failed page must never be mistaken for an empty assignment set.
+        assigned_by_repo: dict[str, list[dict[str, Any]]] = {repo: [] for repo in self.config["repositories"]}
+        allowed = {repo.lower(): repo for repo in assigned_by_repo}
+        for issue in self.github.get_assigned_issues():
+            if "pull_request" in issue:
+                continue
+            repository_url = issue.get("repository_url")
+            if not isinstance(repository_url, str) or not re.fullmatch(r"https://api\.github\.com/repos/[^/]+/[^/]+", repository_url):
+                raise RuntimeError("GitHub returned an assigned issue without a valid repository URL")
+            repo = allowed.get(repository_url.removeprefix("https://api.github.com/repos/").lower())
+            if repo is None:
+                continue
+            if (not isinstance(issue.get("number"), int) or not isinstance(issue.get("assignees"), list)
+                    or not isinstance(issue.get("labels"), list)
+                    or any(not isinstance(user, dict) or not isinstance(user.get("login"), str) for user in issue["assignees"])
+                    or any(not isinstance(label, dict) or not isinstance(label.get("name"), str) for label in issue["labels"])):
+                raise RuntimeError("GitHub returned an incomplete assigned issue")
+            if self.config["developer"].lower() not in [user["login"].lower() for user in issue["assignees"]]:
+                continue
+            if github_review.matches_agent(issue.get("labels", []), self.config.get("agent_id")):
+                assigned_by_repo[repo].append(issue)
         for repo in self.config["repositories"]:
             try:
                 LOGGER.info("Polling repository=%s: checking developer access and protected branches", repo)
                 check_repository(self.github, repo)
-                issues = [issue for issue in self.github.items(f"repos/{repo}/issues?state=open&assignee={self.config['developer']}") if github_review.matches_agent(issue.get("labels", []), self.config.get("agent_id"))]
+                issues = assigned_by_repo[repo]
                 assigned = [issue["number"] for issue in issues if "pull_request" not in issue]
                 new_tasks = unchanged = closed_prs = 0
                 LOGGER.info("Repository=%s: found %s open issues assigned to @%s", repo, len(assigned), self.config["developer"])

@@ -34,6 +34,8 @@ class FakeGitHub(workflow.GitHub):
             "body": "Please implement",
             "state": "open",
             "html_url": "https://github.com/owner/project/issues/1",
+            "repository_url": "https://api.github.com/repos/owner/project",
+            "labels": [],
             "assignees": [{"login": "developer"}],
         }
         self.comments: dict[int, list[dict[str, Any]]] = {1: [], 2: []}
@@ -71,6 +73,8 @@ class FakeGitHub(workflow.GitHub):
         raise AssertionError(path)
 
     def items(self, path: str) -> list[dict[str, Any]]:
+        if path == "issues?filter=assigned&state=open":
+            return [copy.deepcopy(self.issue)] if self.issue["state"] == "open" and self.issue["assignees"] else []
         if path.endswith("/branches"):
             return [{"name": "main", "protected": self.protected}, {"name": "master", "protected": self.protected}]
         if "/issues?" in path:
@@ -164,6 +168,27 @@ def test_closure_and_unassignment_cancel_queued_tasks(environment: Any) -> None:
     assert worker.current_context(job) is None
     worker.poll()
     assert queue.summary()[0]["state"] == "cancelled"
+
+
+def test_failed_global_discovery_preserves_queued_work(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    github, worker, queue = environment
+    worker.poll()
+    def fail() -> Any:
+        raise RuntimeError("incomplete global response")
+    monkeypatch.setattr(github, "get_assigned_issues", fail)
+    with pytest.raises(RuntimeError, match="incomplete global response"):
+        worker.poll()
+    assert queue.summary()[0]["state"] == "queued"
+
+
+def test_global_discovery_filters_repository_and_pull_requests(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    github, worker, queue = environment
+    issue = copy.deepcopy(github.issue)
+    outside = dict(issue, repository_url="https://api.github.com/repos/other/project")
+    pull = dict(issue, pull_request={})
+    monkeypatch.setattr(github, "get_assigned_issues", lambda: [outside, pull])
+    worker.poll()
+    assert queue.summary() == []
 
 
 def git(*args: str, cwd: Path | None = None) -> str:
