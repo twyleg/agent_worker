@@ -51,6 +51,11 @@ def api_server() -> Iterator[tuple[str, list[tuple[str, str, Any, str | None]]]]
             repo_url = base + "/repos/owner/project"
             if path == "/user":
                 result = {"login": "developer", "id": 123, "url": base + "/user"}
+            elif path == "/issues":
+                page = parse_qs(parsed.query).get("page", ["1"])[0]
+                result = [{"id": int(page), "number": int(page), "url": repo_url + "/issues/" + page}]
+                if page == "1":
+                    link = f'<{base}/issues?page=2>; rel="next"'
             elif path == "/repos/owner/project":
                 result = {"id": 1, "url": repo_url, "full_name": "owner/project", "default_branch": "main", "permissions": {"push": True}}
             elif path == "/repos/owner/project/branches":
@@ -133,6 +138,21 @@ def adapter(base: str) -> client.GitHub:
         auth=Auth.Token("test-token-sensitive"), base_url=base, per_page=100, retry=0, seconds_between_requests=0, seconds_between_writes=0
     )
     return instance
+
+
+def test_global_assigned_issues_paginates(api_server: Any) -> None:
+    base, requests = api_server
+    github = adapter(base)
+    try:
+        assert [issue["number"] for issue in github.get_assigned_issues()] == [1, 2]
+        paths = [path for method, path, _, _ in requests if method == "GET"]
+        query = parse_qs(urlsplit(paths[0]).query)
+        assert urlsplit(paths[0]).path == "/issues"
+        assert query["filter"] == ["assigned"]
+        assert query["state"] == ["open"]
+        assert len(paths) == 2
+    finally:
+        github.client.close()
 
 
 def test_real_pygithub_pagination_and_workflow_operations(api_server: Any) -> None:

@@ -128,10 +128,16 @@ class GitHub:
     def items(self, path: str) -> list[dict[str, Any]]:
         return self.api(path, pages=True)  # type: ignore[no-any-return]
 
+    def get_assigned_issues(self) -> list[dict[str, Any]]:
+        """Fetch all assigned open issues, including every page, as snapshots."""
+        return self.items("issues?filter=assigned&state=open")
+
     def _api(self, path: str, method: str, body: dict[str, Any], pages: bool) -> Any:
         parsed = urlsplit(path)
         parts = parsed.path.split("/")
         query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
+        if parts == ["issues"] and method == "GET" and pages:
+            return [snapshot(issue) for issue in self.client.get_user().get_issues(filter="assigned", state="open")]
         if path == "user" and method == "GET":
             return self.client.get_user().raw_data
         if parts[:2] == ["user", "repository_invitations"]:
