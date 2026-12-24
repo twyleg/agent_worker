@@ -6,6 +6,7 @@ import argparse
 import shlex
 import venv
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -38,6 +39,9 @@ CONFIG = Path.home() / ".config/agent-worker/github.json"
 STATE = Path.home() / ".local/state/agent-worker/github"
 REPOSITORIES = Path.home() / "workspace-github"
 SERVICE = "agent-worker-github.service"
+DEFAULT_INTERVAL = 10
+DEFAULT_RECONCILIATION_INTERVAL = 600
+DEFAULT_NOTIFICATION_OVERLAP = 120
 
 LOGGER = logging.getLogger("agent_worker.github_workflow")
 
@@ -110,8 +114,14 @@ def load_config() -> dict[str, Any]:
     validate_identity(config["manager"])
     if config["developer"].lower() == config["manager"].lower():
         raise ValueError("Developer and project manager must be separate GitHub accounts")
-    if not isinstance(config["interval"], int) or config["interval"] < 30:
-        raise ValueError("Polling interval must be at least 30 seconds")
+    for key, default in (
+        ("interval", DEFAULT_INTERVAL),
+        ("reconciliation_interval", DEFAULT_RECONCILIATION_INTERVAL),
+        ("notification_overlap", DEFAULT_NOTIFICATION_OVERLAP),
+    ):
+        value = config.setdefault(key, default)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{key} must be a positive number of seconds")
     for repo in config["repositories"]:
         validate_repo(repo)
     return config
@@ -157,10 +167,20 @@ def by_manager(items: list[dict[str, Any]], manager: str) -> list[dict[str, Any]
     return [item for item in items if item.get("user", {}).get("login", "").lower() == manager.lower()]
 
 
-def collect_context(github: GitHub, config: dict[str, Any], repo: str, issue: dict[str, Any]) -> dict[str, Any]:
+def collect_context(github: GitHub, config: dict[str, Any], repo: str, issue: dict[str, Any], associated_pull: int | None = None) -> dict[str, Any]:
     number = issue["number"]
     comments = github.items(f"repos/{repo}/issues/{number}/comments")
-    pulls = github.items(f"repos/{repo}/pulls?state=all&head={quote(repo.split('/')[0] + ':' + branch_name(number), safe='')}")
+    pulls = []
+    if associated_pull is not None:
+        try:
+            candidate = github.api(f"repos/{repo}/pulls/{associated_pull}")
+            if candidate["head"]["ref"] == branch_name(number) and (candidate["head"].get("repo") or {}).get("full_name", "").lower() == repo.lower():
+                pulls = [candidate]
+        except RuntimeError as error:
+            if "HTTP 404" not in str(error):
+                raise
+    if not pulls:
+        pulls = github.items(f"repos/{repo}/pulls?state=all&head={quote(repo.split('/')[0] + ':' + branch_name(number), safe='')}")
     if len(pulls) > 1:
         raise RuntimeError(f"{repo}#{number}: multiple PRs use the workflow branch; resolve manually")
     pull = pulls[0] if pulls else None
@@ -199,12 +219,20 @@ def collect_context(github: GitHub, config: dict[str, Any], repo: str, issue: di
         result["user"] = {"login": item.get("user", {}).get("login", "")}
         return result
 
+    reopen_events = [event for event in github.items(f"repos/{repo}/issues/{number}/timeline") if event.get("event") == "reopened"]
+    lifecycle = {}
+    if reopen_events:
+        identifier = reopen_events[-1].get("id") or reopen_events[-1].get("node_id")
+        if identifier is None:
+            raise RuntimeError(f"{repo}#{number}: reopening event has no stable identifier")
+        lifecycle["reopened_event"] = str(identifier)
     return {
+        **lifecycle,
         "repository": repo,
         "manager": config["manager"],
         "issue": {key: issue.get(key) for key in ("number", "title", "body", "html_url")},
         "comments": [event(item) for item in comments],
-        "pull_request": {key: pull.get(key) for key in ("number", "state", "html_url", "merged_at")} if pull else None,
+        "pull_request": {key: pull.get(key) for key in ("number", "state", "html_url", "merged_at", "id", "node_id")} if pull else None,
         "reviews": [event(item) for item in discussion],
     }
 
@@ -234,26 +262,86 @@ class Queue:
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(jobs)")}
         if "kind" not in columns:
             self.db.execute("ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'issue'")
+        if "selected" not in columns:
+            self.db.executescript(
+                "BEGIN; ALTER TABLE jobs ADD COLUMN selected INTEGER NOT NULL DEFAULT 0; "
+                "UPDATE jobs SET selected=1 WHERE id IN (SELECT COALESCE(MAX(CASE WHEN state IN ('queued', 'running') "
+                "THEN id END), MAX(id)) FROM jobs GROUP BY repo, issue); COMMIT;"
+            )
+        self.db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS responsibility (
+                repo TEXT, issue INTEGER, updated_at TEXT, PRIMARY KEY(repo, issue)
+            );
+            CREATE TABLE IF NOT EXISTS investigation (
+                repo TEXT, number INTEGER, kind TEXT, PRIMARY KEY(repo, number, kind)
+            );
+            CREATE TABLE IF NOT EXISTS notification (
+                thread TEXT PRIMARY KEY, updated_at TEXT NOT NULL, latest_comment_url TEXT
+            );
+            CREATE TABLE IF NOT EXISTS polling_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS issue_pull (
+                repo TEXT, issue INTEGER, pull INTEGER, issue_id TEXT, pull_id TEXT, fingerprint TEXT,
+                PRIMARY KEY(repo, issue)
+            );
+            """
+        )
         self.db.commit()
+
+    def polling_value(self, key: str, default: Any = None) -> Any:
+        row = self.db.execute("SELECT value FROM polling_state WHERE key=?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    def set_polling_value(self, key: str, value: Any) -> None:
+        self.db.execute("INSERT OR REPLACE INTO polling_state VALUES (?, ?)", (key, json.dumps(value)))
+
+    def schedule(self, repo: str, number: int, kind: str) -> None:
+        self.db.execute("INSERT OR IGNORE INTO investigation VALUES (?, ?, ?)", (repo, number, kind))
+
+    def association(self, repo: str, issue: int) -> int | None:
+        row = self.db.execute("SELECT pull FROM issue_pull WHERE repo=? AND issue=?", (repo, issue)).fetchone()
+        return row["pull"] if row else None
+
+    def remember_pull(self, context: dict[str, Any], issue_id: Any = None) -> None:
+        pull = context.get("pull_request")
+        repo, number = context["repository"], context["issue"]["number"]
+        with self.db:
+            if pull:
+                self.db.execute(
+                    "INSERT INTO issue_pull VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repo, issue) DO UPDATE SET "
+                    "pull=excluded.pull, issue_id=COALESCE(excluded.issue_id, issue_pull.issue_id), "
+                    "pull_id=COALESCE(excluded.pull_id, issue_pull.pull_id), fingerprint=excluded.fingerprint",
+                    (repo, number, pull["number"], issue_id, pull.get("id") or pull.get("node_id"), fingerprint(context)),
+                )
+            else:
+                self.db.execute("DELETE FROM issue_pull WHERE repo=? AND issue=?", (repo, number))
 
     def enqueue(self, context: dict[str, Any]) -> bool:
         repo, issue, digest = context["repository"], context["issue"]["number"], fingerprint(context)
         with self.db:
             if context.get("kind") == "review":
-                for completed in self.db.execute("SELECT context FROM jobs WHERE repo=? AND issue=? AND kind='review' AND state='reviewed'", (repo, issue)):
+                for completed in self.db.execute("SELECT id, context FROM jobs WHERE repo=? AND issue=? AND kind='review' AND state='reviewed'", (repo, issue)):
                     previous = json.loads(completed["context"])
                     if previous["request_id"] == context["request_id"] and previous["head_sha"] == context["head_sha"]:
+                        self.db.execute("UPDATE jobs SET state='superseded' WHERE repo=? AND issue=? AND state='queued'", (repo, issue))
+                        self.db.execute("UPDATE jobs SET selected=(id=?) WHERE repo=? AND issue=?", (completed["id"], repo, issue))
                         return False  # Moving the base alone does not request another review.
             exists = self.db.execute("SELECT id, state FROM jobs WHERE repo=? AND issue=? AND fingerprint=?", (repo, issue, digest)).fetchone()
             if exists:
-                if exists["state"] == "cancelled":
-                    self.db.execute("UPDATE jobs SET state='queued', context=? WHERE id=?", (json.dumps(context), exists["id"]))
-                    LOGGER.info("Requeued job=%s issue=%s#%s after reassignment/reopening", exists["id"], repo, issue)
+                self.db.execute("UPDATE jobs SET selected=(id=?) WHERE repo=? AND issue=?", (exists["id"], repo, issue))
+                self.db.execute(
+                    "UPDATE jobs SET state='superseded' WHERE repo=? AND issue=? AND state='queued' AND id<>?",
+                    (repo, issue, exists["id"]),
+                )
+                if exists["state"] in ("cancelled", "superseded"):
+                    self.db.execute("UPDATE jobs SET state='queued', error='', context=? WHERE id=?", (json.dumps(context), exists["id"]))
+                    LOGGER.info("Requeued job=%s issue=%s#%s after eligibility or context changed", exists["id"], repo, issue)
                     return True
                 return False
             self.db.execute("UPDATE jobs SET state='superseded' WHERE repo=? AND issue=? AND state='queued'", (repo, issue))
+            self.db.execute("UPDATE jobs SET selected=0 WHERE repo=? AND issue=?", (repo, issue))
             inserted = self.db.execute(
-                "INSERT INTO jobs(repo, issue, fingerprint, context, state, kind) VALUES(?,?,?,?, 'queued', ?)",
+                "INSERT INTO jobs(repo, issue, fingerprint, context, state, kind, selected) VALUES(?,?,?,?, 'queued', ?, 1)",
                 (repo, issue, digest, json.dumps(context), context.get("kind", "issue")),
             )
             kind = context.get("kind", "issue")
@@ -288,12 +376,7 @@ class Queue:
         )
 
     def summary(self) -> list[dict[str, Any]]:
-        return [
-            dict(row)
-            for row in self.db.execute(
-                "SELECT id, repo, issue, state, error, kind FROM jobs WHERE id IN (SELECT MAX(id) FROM jobs GROUP BY repo, issue) ORDER BY id"
-            )
-        ]
+        return [dict(row) for row in self.db.execute("SELECT id, repo, issue, state, error, kind FROM jobs WHERE selected=1 ORDER BY id")]
 
 
 RESULT_SCHEMA = {
@@ -357,20 +440,46 @@ class Worker:
         self.config, self.github, self.queue = config, github, queue
         self.errors: dict[str, str] = {}
         self.active: str | None = None
+        self.phase = "idle"
         self.last_poll: float | None = None
         self.stop = threading.Event()
         self.snapshot_lock = threading.Lock()
         self.snapshot: dict[str, Any] = {}
+        self.authenticated = False
+        self.manual_pending = False
+        self.next_responsibility = 0.0
+        self.next_reconciliation = 0.0
+        self.last_reconciliation = queue.polling_value("last_reconciliation")
+        # A changed configuration needs a fresh responsibility/notification baseline.
+        scope = [config["developer"].lower(), config.get("agent_id"), sorted(config["repositories"])]
+        with queue.db:
+            if queue.polling_value("scope") != scope:
+                queue.db.execute("DELETE FROM responsibility")
+                queue.db.execute("DELETE FROM investigation")
+                queue.db.execute("DELETE FROM notification")
+                queue.db.execute("DELETE FROM polling_state WHERE key IN ('notification_cursor', 'last_reconciliation')")
+                queue.set_polling_value("scope", scope)
+                self.last_reconciliation = None
+        if hasattr(github, "notification_poll_interval"):
+            github.notification_poll_interval = queue.polling_value("notification_interval", github.notification_poll_interval)
+        self.next_notification = max(
+            queue.polling_value("notification_due", 0.0),
+            queue.polling_value("notification_last_poll", 0.0) + self.notification_interval,
+        )
 
     def publish_status(self) -> None:
         with self.snapshot_lock:
             self.snapshot = {
                 "active": self.active,
+                "phase": self.phase,
                 "jobs": self.queue.summary(),
                 "errors": self.errors.copy(),
                 "last_poll": self.last_poll,
                 "developer": self.config["developer"],
                 "agent_id": self.config.get("agent_id"),
+                "responsibility_interval": self.config["interval"],
+                "notification_interval": self.notification_interval,
+                "last_reconciliation": self.last_reconciliation,
                 "repositories": list(self.config["repositories"]),
                 "rate_limit": getattr(self.github, "rate_limits", None),
                 "rate_limited_until": getattr(self.github, "retry_at", 0),
@@ -387,6 +496,7 @@ class Worker:
                 heartbeat=time.time(),
                 pid=os.getpid(),
                 state="working" if self.active else "idle",
+                phase="job execution" if self.active else self.phase,
                 poll_requested=(STATE / "poll-request").exists(),
             ),
         )
@@ -400,114 +510,336 @@ class Worker:
                 LOGGER.info("Task still active: %s; detailed Codex output is in runs/JOB_ID/codex.log", self.active)
                 last_report = time.monotonic()
 
-    def poll(self) -> None:
+    def discover_responsibilities(self) -> None:
         started = time.monotonic()
-        LOGGER.info("Agent assignment: %s", self.config.get("agent_id") or "default")
+        allowed = {repo.lower(): repo for repo in self.config["repositories"]}
+        assigned: dict[tuple[str, int], str | None] = {}
+        for issue in self.github.get_assigned_issues():
+            if "pull_request" in issue:
+                continue
+            url = issue.get("repository_url")
+            if not isinstance(url, str) or not re.fullmatch(r"https://api\.github\.com/repos/[^/]+/[^/]+", url):
+                raise RuntimeError("GitHub returned an assigned issue without a valid repository URL")
+            repo = allowed.get(url.removeprefix("https://api.github.com/repos/").lower())
+            if repo is None:
+                continue
+            if (
+                type(issue.get("number")) is not int
+                or not isinstance(issue.get("assignees"), list)
+                or not isinstance(issue.get("labels"), list)
+                or any(not isinstance(user, dict) or not isinstance(user.get("login"), str) for user in issue["assignees"])
+                or any(not isinstance(label, dict) or not isinstance(label.get("name"), str) for label in issue["labels"])
+            ):
+                raise RuntimeError("GitHub returned an incomplete assigned issue")
+            if self.config["developer"].lower() not in [user["login"].lower() for user in issue["assignees"]]:
+                continue
+            if issue.get("state", "open") != "open":
+                continue
+            if github_review.matches_agent(issue["labels"], self.config.get("agent_id")):
+                assigned[repo, issue["number"]] = issue.get("updated_at")
+
+        db = self.queue.db
+        previous = {(row["repo"], row["issue"]): row["updated_at"] for row in db.execute("SELECT * FROM responsibility")}
+        added = assigned.keys() - previous.keys()
+        removed = previous.keys() - assigned.keys()
+        with db:
+            for (repo, number), updated in assigned.items():
+                if (repo, number) in added or previous[repo, number] != updated:
+                    self.queue.schedule(repo, number, "issue")
+                    db.execute("INSERT OR REPLACE INTO responsibility VALUES (?, ?, ?)", (repo, number, updated))
+            for repo, number in removed:
+                db.execute("DELETE FROM responsibility WHERE repo=? AND issue=?", (repo, number))
+                db.execute("DELETE FROM investigation WHERE repo=? AND number=? AND kind='issue'", (repo, number))
+            # Include pre-discovery database rows when migrating an existing worker.
+            revoked = db.execute(
+                "UPDATE jobs SET state='cancelled' WHERE kind='issue' AND state IN ('queued', 'running', 'waiting', 'review', 'failed') "
+                "AND NOT EXISTS (SELECT 1 FROM responsibility WHERE repo=jobs.repo AND issue=jobs.issue)"
+            ).rowcount
+            for job in db.execute("SELECT id, repo FROM jobs WHERE kind='review' AND state='queued'"):
+                if job["repo"].lower() not in allowed:
+                    db.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job["id"],))
+        LOGGER.info(
+            "Responsibility discovery %.3fs: eligible=%s newly_eligible=%s no_longer_eligible=%s revoked_jobs=%s",
+            time.monotonic() - started,
+            len(assigned),
+            len(added),
+            len(removed),
+            revoked,
+        )
+
+    @property
+    def notification_interval(self) -> int:
+        return max(self.config["interval"], getattr(self.github, "notification_poll_interval", 60))
+
+    def discover_notifications(self) -> None:
+        started = time.time()
+        previous = self.queue.polling_value("notification_cursor", started)
+        since = datetime.fromtimestamp(previous - self.config.get("notification_overlap", DEFAULT_NOTIFICATION_OVERLAP), timezone.utc)
+        # Persist an endpoint-specific cooldown even if investigation or the service fails.
+        with self.queue.db:
+            self.queue.set_polling_value("notification_last_poll", started)
+            self.queue.set_polling_value("notification_due", started + self.notification_interval)
+        try:
+            notifications = self.github.get_updated_notifications(since.isoformat(timespec="seconds").replace("+00:00", "Z"))
+        finally:
+            finished = time.time()
+            self.next_notification = finished + self.notification_interval
+            with self.queue.db:
+                self.queue.set_polling_value("notification_last_poll", finished)
+                self.queue.set_polling_value("notification_due", self.next_notification)
+                self.queue.set_polling_value("notification_interval", getattr(self.github, "notification_poll_interval", 60))
+        allowed = {repo.lower(): repo for repo in self.config["repositories"]}
+        db = self.queue.db
+        changed = relevant = 0
+        # The cursor, observed thread versions and durable investigation requests
+        # are committed together. A failed page or interrupted transaction is retried.
+        with db:
+            for notification in notifications:
+                thread, timestamp = notification["id"], notification["updated_at"]
+                observed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                if not isinstance(thread, str) or not thread or observed.tzinfo is None:
+                    raise RuntimeError("GitHub returned an incomplete notification")
+                timestamp = observed.astimezone(timezone.utc).isoformat(timespec="microseconds")
+                subject = notification["subject"]
+                latest = subject.get("latest_comment_url")
+                old = db.execute("SELECT * FROM notification WHERE thread=?", (thread,)).fetchone()
+                if old and (old["updated_at"] > timestamp or (old["updated_at"] == timestamp and old["latest_comment_url"] == latest)):
+                    continue
+                changed += 1
+                repo = allowed.get(notification["repository"]["full_name"].lower())
+                kind = {"Issue": "issue", "PullRequest": "pull"}.get(subject["type"])
+                if repo and kind:
+                    resource = "issues" if kind == "issue" else "pulls"
+                    match = re.fullmatch(r"https://api\.github\.com/repos/([^/]+/[^/]+)/" + resource + r"/([1-9][0-9]*)", subject.get("url") or "")
+                    if not match or match[1].lower() != repo.lower():
+                        raise RuntimeError("GitHub returned a notification without a valid resource URL")
+                    number = int(match[2])
+                    if kind == "pull" or self.responsible(repo, number):
+                        self.queue.schedule(repo, number, kind)
+                        relevant += 1
+                db.execute("INSERT OR REPLACE INTO notification VALUES (?, ?, ?)", (thread, timestamp, latest))
+            self.queue.set_polling_value("notification_cursor", max(started, previous))
+        LOGGER.info(
+            "Notification discovery %.3fs: changed=%s relevant=%s effective_interval=%ss", time.time() - started, changed, relevant, self.notification_interval
+        )
+
+    def responsible(self, repo: str, number: int) -> bool:
+        return self.queue.db.execute("SELECT 1 FROM responsibility WHERE repo=? AND issue=?", (repo, number)).fetchone() is not None
+
+    def investigate_issue(self, repo: str, number: int, reconcile: bool = False) -> bool:
+        if not self.responsible(repo, number):
+            return False
+        issue = self.github.api(f"repos/{repo}/issues/{number}")
+        if (
+            issue["state"] != "open"
+            or "pull_request" in issue
+            or self.config["developer"].lower() not in [user["login"].lower() for user in issue["assignees"]]
+            or not github_review.matches_agent(issue["labels"], self.config.get("agent_id"))
+        ):
+            with self.queue.db:
+                self.queue.db.execute(
+                    "UPDATE jobs SET state='cancelled' WHERE repo=? AND issue=? AND kind='issue' AND state IN ('queued', 'waiting', 'review')", (repo, number)
+                )
+                self.queue.db.execute("DELETE FROM responsibility WHERE repo=? AND issue=?", (repo, number))
+            return False
+        associated_pull = None if reconcile else self.queue.association(repo, number)
+        context = collect_context(self.github, self.config, repo, issue, associated_pull)
+        self.queue.remember_pull(context, issue.get("id") or issue.get("node_id"))
+        pull = context["pull_request"]
+        if pull and pull["state"] == "closed":
+            LOGGER.info("Skipping issue=%s#%s: pull request #%s is %s", repo, number, pull["number"], "merged" if pull["merged_at"] else "closed")
+            with self.queue.db:
+                self.queue.db.execute(
+                    "UPDATE jobs SET state=? WHERE repo=? AND issue=? AND kind='issue' AND state NOT IN ('superseded', 'cancelled')",
+                    ("done" if pull["merged_at"] else "cancelled", repo, number),
+                )
+            return False
+        return self.queue.enqueue(context)
+
+    def investigate_pull(self, repo: str, pull: dict[str, Any], collected: set[tuple[str, int]]) -> bool:
+        number = pull["number"]
+        # Recover an association made by an older version or another instance.
+        # Only the developer's own workflow branch can identify an issue-backed PR.
+        head = pull.get("head") or {}
+        match = re.fullmatch(r"agent-worker/issue-([1-9][0-9]*)", head.get("ref", ""))
+        if (
+            match
+            and pull["user"]["login"].lower() == self.config["developer"].lower()
+            and (head.get("repo") or {}).get("full_name", "").lower() == repo.lower()
+        ):
+            issue = int(match[1])
+            if (repo, issue) not in collected and self.responsible(repo, issue):
+                queued = self.investigate_issue(repo, issue)
+                collected.add((repo, issue))
+                return queued
+            return False
+        task = github_review.context(self.github, self.config, repo, pull)
+        if task is not None:
+            return self.queue.enqueue(task)
+        with self.queue.db:
+            self.queue.db.execute("UPDATE jobs SET state='cancelled' WHERE repo=? AND issue=? AND kind='review' AND state='queued'", (repo, number))
+        return False
+
+    def reconciliation_check(self, repo: str, checks: dict[str, str | None]) -> None:
+        if repo not in checks:
+            try:
+                check_repository(self.github, repo)
+                checks[repo] = None
+            except RateLimitError:
+                raise
+            except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+                checks[repo] = str(error)
+        if checks[repo] is not None:
+            raise RuntimeError(checks[repo])
+
+    def process_investigations(self, collected: set[tuple[str, int]], checks: dict[str, str | None] | None = None) -> int:
+        started = time.monotonic()
+        count = queued = 0
+        db = self.queue.db
+        failed: set[str] = set()
+        for row in list(db.execute("SELECT * FROM investigation ORDER BY kind, repo, number")):
+            repo, number, kind = row["repo"], row["number"], row["kind"]
+            if repo in failed:
+                continue
+            try:
+                if repo in self.config["repositories"]:
+                    if checks is not None:
+                        self.reconciliation_check(repo, checks)
+                    if kind == "issue":
+                        if (repo, number) not in collected:
+                            count += 1
+                            queued += int(self.investigate_issue(repo, number, reconcile=checks is not None))
+                            collected.add((repo, number))
+                    else:
+                        count += 1
+                        associated = db.execute("SELECT issue FROM issue_pull WHERE repo=? AND pull=?", (repo, number)).fetchone()
+                        if associated and (repo, associated["issue"]) in collected:
+                            pass
+                        elif associated and self.responsible(repo, associated["issue"]):
+                            queued += int(self.investigate_issue(repo, associated["issue"], reconcile=checks is not None))
+                            collected.add((repo, associated["issue"]))
+                        else:
+                            queued += int(self.investigate_pull(repo, self.github.api(f"repos/{repo}/pulls/{number}"), collected))
+                with db:
+                    db.execute("DELETE FROM investigation WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
+                self.errors.pop(repo, None)
+            except RateLimitError:
+                raise
+            except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+                failed.add(repo)
+                self.errors[repo] = str(error)
+                LOGGER.error("Repository=%s targeted context failed; work blocked: %s", repo, error)
+        LOGGER.info("Targeted context collection %.3fs: investigations=%s newly_queued=%s", time.monotonic() - started, count, queued)
+        return queued
+
+    def reconcile(self, collected: set[tuple[str, int]], checks: dict[str, str | None]) -> None:
+        started = time.monotonic()
+        LOGGER.info("Full reconciliation started")
+        db = self.queue.db
+        with db:
+            for row in db.execute("SELECT repo, issue FROM responsibility"):
+                if (row["repo"], row["issue"]) not in collected:
+                    self.queue.schedule(row["repo"], row["issue"], "issue")
+        self.process_investigations(collected, checks)
+        for repo in self.config["repositories"]:
+            try:
+                self.reconciliation_check(repo, checks)
+                requested = set()
+                for pull in self.github.items(f"repos/{repo}/pulls?state=open"):
+                    task = github_review.context(self.github, self.config, repo, pull)
+                    if task is not None:
+                        requested.add(pull["number"])
+                        self.queue.enqueue(task)
+                for job in list(db.execute("SELECT * FROM jobs WHERE repo=? AND kind='review' AND state='queued'", (repo,))):
+                    if job["issue"] not in requested:
+                        self.queue.update(job, "cancelled")
+                if not db.execute("SELECT 1 FROM investigation WHERE repo=?", (repo,)).fetchone():
+                    self.errors.pop(repo, None)
+            except RateLimitError:
+                raise
+            except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+                self.errors[repo] = str(error)
+                LOGGER.error("Repository=%s poll failed; work blocked: %s", repo, error)
+        if not any(repo in self.errors for repo in self.config["repositories"]) and not db.execute("SELECT 1 FROM investigation").fetchone():
+            self.last_reconciliation = time.time()
+            with db:
+                self.queue.set_polling_value("last_reconciliation", self.last_reconciliation)
+            self.next_reconciliation = time.time() + self.config.get("reconciliation_interval", DEFAULT_RECONCILIATION_INTERVAL)
+        else:
+            self.next_reconciliation = time.time() + self.config["interval"]
+        LOGGER.info("Full reconciliation completed in %.3fs; last successful=%s", time.monotonic() - started, self.last_reconciliation)
+
+    def poll(self, force: bool = True, prioritize_jobs: bool = False) -> None:
+        self.phase = "lightweight polling"
+        started = time.monotonic()
+        before_304 = getattr(self.github, "not_modified", 0)
+        before_requests = getattr(self.github, "discovery_requests", 0)
         LOGGER.info("Poll started: developer=@%s repositories=%s", self.config["developer"], len(self.config["repositories"]))
+        LOGGER.info(
+            "Agent assignment: %s; responsibility interval=%ss notification interval=%ss",
+            self.config.get("agent_id") or "default",
+            self.config["interval"],
+            self.notification_interval,
+        )
         LOGGER.info("Registered repositories being polled: %s", ", ".join(self.config["repositories"]) or "none")
         if not self.config["repositories"]:
             LOGGER.warning(
                 "No repositories registered. Adding a GitHub collaborator does not register a project; run 'agent_worker github add OWNER/REPO' on the host"
             )
-        authenticate(self.github, self.config)
-        # Fetch the complete global list before changing any queued jobs.  A
-        # failed page must never be mistaken for an empty assignment set.
-        assigned_by_repo: dict[str, list[dict[str, Any]]] = {repo: [] for repo in self.config["repositories"]}
-        allowed = {repo.lower(): repo for repo in assigned_by_repo}
-        for issue in self.github.get_assigned_issues():
-            if "pull_request" in issue:
-                continue
-            repository_url = issue.get("repository_url")
-            if not isinstance(repository_url, str) or not re.fullmatch(r"https://api\.github\.com/repos/[^/]+/[^/]+", repository_url):
-                raise RuntimeError("GitHub returned an assigned issue without a valid repository URL")
-            repo = allowed.get(repository_url.removeprefix("https://api.github.com/repos/").lower())
-            if repo is None:
-                continue
-            if (not isinstance(issue.get("number"), int) or not isinstance(issue.get("assignees"), list)
-                    or not isinstance(issue.get("labels"), list)
-                    or any(not isinstance(user, dict) or not isinstance(user.get("login"), str) for user in issue["assignees"])
-                    or any(not isinstance(label, dict) or not isinstance(label.get("name"), str) for label in issue["labels"])):
-                raise RuntimeError("GitHub returned an incomplete assigned issue")
-            if self.config["developer"].lower() not in [user["login"].lower() for user in issue["assignees"]]:
-                continue
-            if github_review.matches_agent(issue.get("labels", []), self.config.get("agent_id")):
-                assigned_by_repo[repo].append(issue)
-        for repo in self.config["repositories"]:
+        if getattr(self.github, "retry_at", 0) > time.time():
+            raise RateLimitError("GitHub API rate limited; waiting for cooldown")
+        if not self.authenticated or time.time() >= self.next_reconciliation:
+            authenticate(self.github, self.config)
+            self.authenticated = True
+        discovery_error = None
+        if force or time.time() >= min(self.next_responsibility, self.next_reconciliation):
             try:
-                LOGGER.info("Polling repository=%s: checking developer access and protected branches", repo)
-                check_repository(self.github, repo)
-                issues = assigned_by_repo[repo]
-                assigned = [issue["number"] for issue in issues if "pull_request" not in issue]
-                new_tasks = unchanged = closed_prs = 0
-                LOGGER.info("Repository=%s: found %s open issues assigned to @%s", repo, len(assigned), self.config["developer"])
-                for existing in self.queue.summary():
-                    if existing["kind"] == "issue" and existing["repo"] == repo and existing["issue"] not in assigned and existing["state"] != "cancelled":
-                        with self.queue.db:
-                            self.queue.db.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (existing["id"],))
-                        LOGGER.info("Cancelled job=%s issue=%s#%s: issue closed or assignment removed", existing["id"], repo, existing["issue"])
-                for issue in issues:
-                    if "pull_request" in issue:
-                        continue
-                    context = collect_context(self.github, self.config, repo, issue)
-                    if context["pull_request"] and context["pull_request"]["state"] == "closed":
-                        closed_prs += 1
-                        LOGGER.info(
-                            "Skipping issue=%s#%s: pull request #%s is %s",
-                            repo,
-                            issue["number"],
-                            context["pull_request"]["number"],
-                            "merged" if context["pull_request"]["merged_at"] else "closed",
-                        )
-                        with self.queue.db:
-                            self.queue.db.execute(
-                                "UPDATE jobs SET state=? WHERE repo=? AND issue=? AND state NOT IN ('superseded', 'cancelled')",
-                                ("done" if context["pull_request"]["merged_at"] else "cancelled", repo, issue["number"]),
-                            )
-                        continue
-                    if self.queue.enqueue(context):
-                        new_tasks += 1
-                    else:
-                        unchanged += 1
-                requested: set[int] = set()
-                review_tasks = 0
-                for pull in self.github.items(f"repos/{repo}/pulls?state=open"):
-                    task = github_review.context(self.github, self.config, repo, pull)
-                    if task is not None:
-                        requested.add(pull["number"])
-                        review_tasks += int(self.queue.enqueue(task))
-                for existing in self.queue.summary():
-                    if existing["repo"] == repo and existing["kind"] == "review" and existing["state"] == "queued" and existing["issue"] not in requested:
-                        self.queue.update(existing, "cancelled")
-                LOGGER.info(
-                    "Repository=%s poll results: new_or_updated=%s unchanged=%s closed_pr=%s review_requests=%s new_reviews=%s",
-                    repo,
-                    new_tasks,
-                    unchanged,
-                    closed_prs,
-                    len(requested),
-                    review_tasks,
-                )
-                self.errors.pop(repo, None)
+                self.discover_responsibilities()
             except RateLimitError:
-                raise  # Stop the whole poll; do not continue requesting other repositories.
-            except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-                self.errors[repo] = str(error)
-                LOGGER.error("Repository=%s poll failed; work blocked: %s", repo, error)
+                raise
+            except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+                discovery_error = error
+            finally:
+                self.next_responsibility = time.time() + self.config["interval"]
+        if time.time() >= self.next_notification:
+            try:
+                self.discover_notifications()
+                self.errors.pop("notifications", None)
+            except RateLimitError:
+                raise
+            except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+                self.errors["notifications"] = str(error)
+                LOGGER.error("Notification discovery failed: %s", error)
+        if discovery_error:
+            raise discovery_error
+        collected: set[tuple[str, int]] = set()
+        reconciliation_due = time.time() >= self.next_reconciliation
+        checks: dict[str, str | None] = {}
+        self.phase = "targeted context collection"
+        queued = self.process_investigations(collected, checks if reconciliation_due else None)
+        if reconciliation_due:
+            if prioritize_jobs and queued and self.queue.next(set(self.errors)) is not None:
+                LOGGER.info("Full reconciliation deferred until newly discovered work starts")
+            else:
+                self.phase = "full reconciliation"
+                self.reconcile(collected, checks)
         jobs = self.queue.summary()
         counts = {state: sum(job["state"] == state for job in jobs) for state in ("queued", "waiting", "review", "failed")}
         LOGGER.info(
-            "Poll completed in %.1fs: queued=%s waiting=%s review=%s failed=%s blocked_repositories=%s",
+            "Poll completed in %.3fs: queued=%s waiting=%s review=%s failed=%s discovery_requests=%s not_modified=%s",
             time.monotonic() - started,
             counts["queued"],
             counts["waiting"],
             counts["review"],
             counts["failed"],
-            len(self.errors),
+            getattr(self.github, "discovery_requests", 0) - before_requests,
+            getattr(self.github, "not_modified", 0) - before_304,
         )
         budget = getattr(self.github, "rate_limits", None)
         if budget:
             LOGGER.info("GitHub API budget: %s/%s requests remaining; reset_epoch=%s", budget["remaining"], budget["limit"], budget["reset"])
         self.last_poll = time.time()
+        self.phase = "idle"
         self.publish_status()
 
     def current_context(self, job: sqlite3.Row) -> dict[str, Any] | None:
@@ -515,9 +847,17 @@ class Worker:
         if repo not in self.config["repositories"]:
             return None
         issue = self.github.api(f"repos/{repo}/issues/{number}")
-        if issue["state"] != "open" or self.config["developer"].lower() not in [user["login"].lower() for user in issue["assignees"]] or not github_review.matches_agent(issue.get("labels", []), self.config.get("agent_id")):
+        if (
+            issue["state"] != "open"
+            or self.config["developer"].lower() not in [user["login"].lower() for user in issue["assignees"]]
+            or "pull_request" in issue
+            or not github_review.matches_agent(issue["labels"], self.config.get("agent_id"))
+        ):
+            with self.queue.db:
+                self.queue.db.execute("DELETE FROM responsibility WHERE repo=? AND issue=?", (repo, number))
             return None
         context = collect_context(self.github, self.config, repo, issue)
+        self.queue.remember_pull(context, issue.get("id") or issue.get("node_id"))
         pull = context["pull_request"]
         if pull and pull["state"] == "closed":
             return None
@@ -536,6 +876,9 @@ class Worker:
         started = time.monotonic()
         LOGGER.info("Starting job=%s issue=%s#%s: validating identity, assignment and protection", job["id"], repo, number)
         user = authenticate(self.github, self.config)
+        if repo not in self.config["repositories"]:
+            self.queue.update(job, "cancelled")
+            return
         metadata = check_repository(self.github, repo)
         context = self.current_context(job)
         if context is None:
@@ -624,6 +967,7 @@ class Worker:
             else:
                 LOGGER.info("Job=%s updating existing pull request=%s", job["id"], pull["html_url"])
                 self.reply(repo, pull["number"], result["message"], marker)
+            self.queue.remember_pull(dict(latest, pull_request=pull))
             LOGGER.info("Job=%s requesting review from @%s for %s", job["id"], self.config["manager"], pull["html_url"])
             self.github.api(f"repos/{repo}/pulls/{pull['number']}/requested_reviewers", "POST", {"reviewers": [self.config["manager"]]})
             self.reply(repo, number, f"Ready for review: {pull['html_url']}\n\n{result['message']}", marker)
@@ -674,7 +1018,9 @@ class Worker:
         command("git", "fetch", "origin", f"+refs/pull/{number}/head:{ref}", task["base_sha"], cwd=path)
         if command("git", "rev-parse", ref, cwd=path) != task["head_sha"]:
             self.queue.update(job, "superseded")
-            return  # The next poll will enqueue the new head if still requested.
+            with self.queue.db:
+                self.queue.schedule(repo, number, "pull")
+            return
         command("git", "checkout", "--detach", task["head_sha"], cwd=path)
         directory = STATE / "runs" / str(job["id"])
         saved = directory / "review-result.json"
@@ -719,6 +1065,7 @@ class Worker:
         deadline = time.monotonic() + delay
         while not self.stop.is_set():
             if self.consume_poll_request():
+                self.manual_pending = True
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -744,11 +1091,13 @@ class Worker:
         thread.start()
         try:
             while not self.stop.is_set():
-                self.consume_poll_request()
+                manual = self.consume_poll_request() or self.manual_pending
+                self.manual_pending = False
                 try:
-                    self.poll()
+                    self.poll(force=manual, prioritize_jobs=not once)
                     self.errors.pop("poll", None)
-                except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                    self.phase = "idle"
                     self.errors["poll"] = str(error)
                     LOGGER.error("Poll failed; no work will start: %s", error)
                 job = self.queue.next(set(self.errors))
@@ -766,7 +1115,7 @@ class Worker:
                         self.queue.update(job, "queued")
                         self.errors["poll"] = str(error)
                         LOGGER.warning("Job=%s deferred by GitHub rate limit; retained in queue: %s", job["id"], error)
-                    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                    except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                         self.queue.update(job, "failed", str(error))
                     LOGGER.info("Finished job=%s issue=%s after %.1fs", job["id"], self.active, time.monotonic() - job_started)
                     self.active = None
@@ -775,7 +1124,16 @@ class Worker:
                 self.publish_status()
                 if once:
                     return
-                delay = max(self.config["interval"], getattr(self.github, "retry_at", 0) - time.time())
+                now = time.time()
+                delay = max(
+                    0.0,
+                    min(self.next_responsibility, self.next_notification, self.next_reconciliation) - now,
+                    getattr(self.github, "retry_at", 0) - now,
+                )
+                if self.errors.get("poll"):
+                    delay = max(delay, self.config["interval"])
+                if self.queue.next(set(self.errors)) and not self.errors.get("poll"):
+                    delay = max(0.0, getattr(self.github, "retry_at", 0) - now)
                 LOGGER.info("Waiting %.1fs before next poll%s", delay, " (GitHub rate-limit backoff)" if delay > self.config["interval"] else "")
                 self.wait_for_poll(delay)
         finally:
@@ -831,7 +1189,9 @@ def main(argv: list[str] | None = None) -> None:
     configure = actions.add_parser("configure")
     configure.add_argument("--developer", required=True)
     configure.add_argument("--manager", required=True)
-    configure.add_argument("--interval", type=int, default=60)
+    configure.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
+    configure.add_argument("--reconciliation-interval", type=int, default=DEFAULT_RECONCILIATION_INTERVAL)
+    configure.add_argument("--notification-overlap", type=int, default=DEFAULT_NOTIFICATION_OVERLAP)
     configure.add_argument("--agent-id")
     add = actions.add_parser("add")
     add.add_argument("repository")
@@ -871,7 +1231,15 @@ def main(argv: list[str] | None = None) -> None:
         os.execv(str(python), [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
     if args.action == "config":
         config = load_config()
-        print(json.dumps({key: config[key] for key in ("developer", "manager", "interval", "repositories", "agent_id") if key in config}))
+        print(
+            json.dumps(
+                {
+                    key: config[key]
+                    for key in ("developer", "manager", "interval", "repositories", "agent_id", "reconciliation_interval", "notification_overlap")
+                    if key in config
+                }
+            )
+        )
         return
     if args.action == "status":
         print(json.dumps(status(), indent=2))
@@ -904,8 +1272,10 @@ def main(argv: list[str] | None = None) -> None:
                 if previous["developer"].lower() != args.developer.lower() or previous["manager"].lower() != args.manager.lower():
                     raise ValueError("Existing workflow identities cannot be changed; use a separate VM for another team")
                 config["repositories"] = previous["repositories"]
-            if args.interval < 30 or args.developer.lower() == args.manager.lower():
-                raise ValueError("Use separate accounts and a polling interval of at least 30 seconds")
+            config["reconciliation_interval"] = args.reconciliation_interval
+            config["notification_overlap"] = args.notification_overlap
+            if min(args.interval, args.reconciliation_interval, args.notification_overlap) < 1 or args.developer.lower() == args.manager.lower():
+                raise ValueError("Use separate accounts and positive polling intervals and overlap")
             atomic_json(CONFIG, config)
             print(f"Configured developer @{args.developer} and manager @{args.manager}")
             return
@@ -940,7 +1310,7 @@ def main(argv: list[str] | None = None) -> None:
             if args.action == "retry":
                 with queue.db:
                     cursor = queue.db.execute(
-                        "UPDATE jobs SET state='queued', error='' WHERE id=? AND state='failed' AND id IN (SELECT MAX(id) FROM jobs GROUP BY repo, issue)",
+                        "UPDATE jobs SET state='queued', error='' WHERE id=? AND state='failed' AND selected=1",
                         (args.job,),
                     )
                     if not cursor.rowcount:

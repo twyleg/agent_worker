@@ -11,11 +11,14 @@ from typing import Any
 
 
 def matches_agent(labels: list[dict[str, Any]], agent_id: str | None) -> bool:
-    assignments = {label["name"] for label in labels if label.get("name", "").startswith("assigned_agent:")}
+    if not isinstance(labels, list) or any(not isinstance(label, dict) or not isinstance(label.get("name"), str) for label in labels):
+        raise RuntimeError("GitHub returned incomplete agent assignment labels")
+    assignments = {label["name"] for label in labels if label["name"].startswith("assigned_agent:")}
     if len(assignments) > 1:
         logging.getLogger("agent_worker.github_workflow").warning("Ambiguous agent assignment: %s", sorted(assignments))
         return False
     return assignments == ({f"assigned_agent:{agent_id}"} if agent_id is not None else set())
+
 
 SCHEMA = {
     "type": "object",
@@ -46,9 +49,9 @@ def context(github: Any, config: dict[str, Any], repo: str, pull: dict[str, Any]
     developer = config["developer"].lower()
     if (
         pull["state"] != "open"
-        or not matches_agent(pull.get("labels", []), config.get("agent_id"))
         or pull.get("draft")
         or pull["user"]["login"].lower() == developer
+        or not matches_agent(pull["labels"], config.get("agent_id"))
         or developer not in [user["login"].lower() for user in pull.get("requested_reviewers", [])]
     ):
         return None

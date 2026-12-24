@@ -165,12 +165,30 @@ class Application(SubcommandApplication):
             command="github configure",
             help="Install the opt-in GitHub worker in the guest",
             description="Set the team identities, install the guest Python environment and user service; polling stays disabled.",
-            handler=cast(Command.Handler, lambda args: GitHubWorkflow(self.vm).configure(args.developer, args.manager, args.interval, **({"agent_id": args.agent_id} if args.agent_id is not None else {}))),
+            handler=cast(
+                Command.Handler,
+                lambda args: GitHubWorkflow(self.vm).configure(
+                    args.developer,
+                    args.manager,
+                    args.interval,
+                    **{
+                        key: value
+                        for key, value in {
+                            "agent_id": args.agent_id,
+                            "reconciliation_interval": args.reconciliation_interval,
+                            "notification_overlap": args.notification_overlap,
+                        }.items()
+                        if value is not None
+                    },
+                ),
+            ),
         )
         configure.parser.add_argument("--developer", required=True, help="Machine account GitHub username")
         configure.parser.add_argument("--manager", required=True, help="Your GitHub username and required reviewer")
         configure.parser.add_argument("--agent-id", help="Instance assignment label ID")
-        configure.parser.add_argument("--interval", type=int, default=60, help="Poll interval in seconds (minimum 30)")
+        configure.parser.add_argument("--interval", type=int, default=10, help="Responsibility polling interval in seconds (default 10)")
+        configure.parser.add_argument("--reconciliation-interval", type=int, help="Full reconciliation interval in seconds (default 600)")
+        configure.parser.add_argument("--notification-overlap", type=int, help="Notification polling overlap in seconds (default 120)")
         login = self.add_subcommand(
             command="github login",
             help="Save a GitHub token for the guest or host",

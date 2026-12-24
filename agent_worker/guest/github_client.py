@@ -78,22 +78,28 @@ class GitHub:
         self.retry_at = 0.0
         self.rate_limits: dict[str, int] | None = None
         self.backoff = 0
-        self._discovery_cache: dict[tuple[str, tuple[tuple[str, str], ...], int], tuple[list[dict[str, Any]], str | None, int | None]] = {}
+        self._discovery_cache: dict[tuple[str, tuple[tuple[str, str], ...], int], tuple[list[dict[str, Any]], str | None, int | None, str | None]] = {}
         self.not_modified = 0
+        self.discovery_requests = 0
+        self.notification_poll_interval = 60
 
-    def api(self, path: str, method: str = "GET", body: Any = None, pages: bool = False) -> Any:
-        from github import GithubException, RateLimitExceededException
-        from requests import RequestException
-
+    def check_cooldown(self) -> None:
         now = time.time()
         if self.rate_limits and self.rate_limits["remaining"] == 0 and self.rate_limits["reset"] > now:
             self.retry_at = max(self.retry_at, self.rate_limits["reset"] + 1)
         if self.retry_at > now:
             raise RateLimitError(f"GitHub API rate limited; retry after {self.retry_at:.0f} (in {self.retry_at - now:.0f}s)")
+
+    def api(self, path: str, method: str = "GET", body: Any = None, pages: bool = False) -> Any:
+        from github import GithubException, RateLimitExceededException
+        from requests import RequestException
+
+        self.check_cooldown()
         try:
             result = self._api(path, method, body or {}, pages)
-            remaining, limit = self.client.rate_limiting
-            self.rate_limits = {"remaining": remaining, "limit": limit, "reset": self.client.rate_limiting_resettime}
+            if urlsplit(path).path not in ("issues", "notifications"):
+                remaining, limit = self.client.rate_limiting
+                self.rate_limits = {"remaining": remaining, "limit": limit, "reset": self.client.rate_limiting_resettime}
             self.backoff = 0
             return result
         except GithubException as error:
@@ -136,14 +142,19 @@ class GitHub:
         """Fetch all assigned open issues, including every page, as snapshots."""
         return self.items("issues?filter=assigned&state=open")
 
+    def get_updated_notifications(self, since: str) -> list[dict[str, Any]]:
+        from urllib.parse import urlencode
+
+        return self.items("notifications?" + urlencode({"all": "true", "since": since}))
+
     def _conditional_pages(self, path: str, parameters: dict[str, str]) -> list[dict[str, Any]]:
         """Fetch every page, replacing the cache only after the whole list succeeds."""
         from github import GithubException
 
         base = tuple(sorted(parameters.items()))
-        page = 1
+        page: int | None = 1
         seen: set[int] = set()
-        staged: dict[tuple[str, tuple[tuple[str, str], ...], int], tuple[list[dict[str, Any]], str | None, int | None]] = {}
+        staged: dict[tuple[str, tuple[tuple[str, str], ...], int], tuple[list[dict[str, Any]], str | None, int | None, str | None]] = {}
         result: list[dict[str, Any]] = []
         while page is not None:
             if page in seen:
@@ -152,20 +163,46 @@ class GitHub:
             key = (path, base, page)
             cached = self._discovery_cache.get(key)
             headers = {"If-None-Match": cached[1]} if cached and cached[1] else {}
-            status, response_headers, raw = self.client.requester.requestJson(
-                "GET", path, parameters=dict(parameters, page=str(page)), headers=headers
-            )
+            if cached and not cached[1] and cached[3]:
+                headers["If-Modified-Since"] = cached[3]
+            self.check_cooldown()
+            self.discovery_requests += 1
+            status, response_headers, raw = self.client.requester.requestJson("GET", path, parameters=dict(parameters, page=str(page)), headers=headers)
             response_headers = {str(k).lower(): v for k, v in response_headers.items()}
+            try:
+                self.rate_limits = {
+                    "remaining": int(response_headers["x-ratelimit-remaining"]),
+                    "limit": int(response_headers["x-ratelimit-limit"]),
+                    "reset": int(response_headers["x-ratelimit-reset"]),
+                }
+            except (KeyError, ValueError, TypeError):
+                pass
+            if path == "/notifications":
+                try:
+                    self.notification_poll_interval = max(1, int(response_headers["x-poll-interval"]))
+                except (KeyError, ValueError, TypeError):
+                    pass
             if status == 304:
                 if cached is None:
                     raise RuntimeError("GitHub returned 304 without a cached page")
-                entries, etag, next_page = cached
+                entries, etag, next_page, modified = cached
+                etag = response_headers.get("etag", etag)
+                modified = response_headers.get("last-modified", modified)
                 self.not_modified += 1
             elif status == 200:
                 entries = json.loads(raw)
                 if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
                     raise RuntimeError("GitHub returned an incomplete discovery page")
                 etag = response_headers.get("etag")
+                modified = response_headers.get("last-modified")
+                next_page = None
+            else:
+                try:
+                    data = json.loads(raw)
+                except (ValueError, TypeError):
+                    data = {}
+                raise GithubException(status, data, response_headers)
+            if status == 200 or "link" in response_headers:
                 next_page = None
                 for link in response_headers.get("link", "").split(","):
                     match = re.match(r'\s*<([^>]+)>\s*;\s*rel="next"', link)
@@ -179,15 +216,14 @@ class GitHub:
                                 raise ValueError
                         except (KeyError, ValueError, IndexError):
                             raise RuntimeError("GitHub returned an invalid pagination link") from None
-            else:
-                try:
-                    data = json.loads(raw)
-                except (ValueError, TypeError):
-                    data = {}
-                raise GithubException(status, data, response_headers)
-            staged[key] = (entries, etag, next_page)
+            # A full final page may gain a following page without its own body
+            # changing. Probe it even if GitHub omits Link on a 304.
+            if next_page is None and len(entries) == int(parameters["per_page"]):
+                next_page = page + 1
+            staged[key] = (entries, etag, next_page, modified)
             result.extend(entries)
             page = next_page
+        self._discovery_cache = {key: value for key, value in self._discovery_cache.items() if key[0] != path}
         self._discovery_cache.update(staged)
         return result
 
@@ -197,6 +233,8 @@ class GitHub:
         query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
         if parts == ["issues"] and method == "GET" and pages:
             return self._conditional_pages("/issues", {"filter": "assigned", "state": "open", "per_page": "100"})
+        if parts == ["notifications"] and method == "GET" and pages:
+            return self._conditional_pages("/notifications", {"all": "true", "per_page": "100", "since": query["since"]})
         if path == "user" and method == "GET":
             return self.client.get_user().raw_data
         if parts[:2] == ["user", "repository_invitations"]:

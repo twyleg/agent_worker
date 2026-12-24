@@ -17,7 +17,14 @@ from agent_worker import github as host
 from agent_worker.main import Application
 
 
-CONFIG: dict[str, Any] = {"developer": "developer", "manager": "manager", "interval": 30, "repositories": ["owner/project"]}
+CONFIG: dict[str, Any] = {
+    "developer": "developer",
+    "manager": "manager",
+    "interval": 30,
+    "reconciliation_interval": 600,
+    "notification_overlap": 120,
+    "repositories": ["owner/project"],
+}
 PROTECTION: dict[str, Any] = {
     "required_pull_request_reviews": {"required_approving_review_count": 1, "require_code_owner_reviews": True, "dismiss_stale_reviews": True},
     "enforce_admins": {"enabled": True},
@@ -46,6 +53,12 @@ class FakeGitHub(workflow.GitHub):
         self.protected = True
         self.posts: list[tuple[str, Any]] = []
         self.login = "developer"
+        self.notification_poll_interval = 10
+        self.notifications: list[dict[str, Any]] = []
+        self.timeline: list[dict[str, Any]] = []
+
+    def get_updated_notifications(self, since: str) -> list[dict[str, Any]]:
+        return copy.deepcopy(self.notifications)
 
     def api(self, path: str, method: str = "GET", body: Any = None, pages: bool = False) -> Any:
         if method != "GET":
@@ -68,6 +81,8 @@ class FakeGitHub(workflow.GitHub):
             return self.protection
         if "/contents/" in path:
             return {"content": base64.b64encode(b"* @manager\n").decode()}
+        if path == "repos/owner/project/pulls/2" and self.pull:
+            return copy.deepcopy(self.pull)
         if path == "repos/owner/project/issues/1":
             return copy.deepcopy(self.issue)
         raise AssertionError(path)
@@ -75,6 +90,8 @@ class FakeGitHub(workflow.GitHub):
     def items(self, path: str) -> list[dict[str, Any]]:
         if path == "issues?filter=assigned&state=open":
             return [copy.deepcopy(self.issue)] if self.issue["state"] == "open" and self.issue["assignees"] else []
+        if path.endswith("/issues/1/timeline"):
+            return copy.deepcopy(self.timeline)
         if path.endswith("/branches"):
             return [{"name": "main", "protected": self.protected}, {"name": "master", "protected": self.protected}]
         if "/issues?" in path:
@@ -98,7 +115,7 @@ def environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tup
     workflow.atomic_json(workflow.CONFIG, CONFIG)
     github = FakeGitHub()
     queue = workflow.Queue(tmp_path / "state/queue.sqlite3")
-    worker = workflow.Worker(copy.deepcopy(CONFIG), github, queue)
+    worker = workflow.Worker(dict(CONFIG, reconciliation_interval=0), github, queue)
     yield github, worker, queue
     queue.db.close()
 
@@ -156,6 +173,7 @@ def test_poll_blocks_unsafe_repository_and_wrong_account(environment: Any) -> No
     worker.poll()
     assert worker.errors and queue.next() is None
     github.login = "manager"
+    worker.next_reconciliation = 0
     with pytest.raises(RuntimeError, match="Guest token must authenticate"):
         worker.poll()
 
@@ -173,8 +191,10 @@ def test_closure_and_unassignment_cancel_queued_tasks(environment: Any) -> None:
 def test_failed_global_discovery_preserves_queued_work(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     github, worker, queue = environment
     worker.poll()
+
     def fail() -> Any:
         raise RuntimeError("incomplete global response")
+
     monkeypatch.setattr(github, "get_assigned_issues", fail)
     with pytest.raises(RuntimeError, match="incomplete global response"):
         worker.poll()
@@ -354,7 +374,7 @@ def test_github_cli_handlers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.setattr("agent_worker.main.GitHubWorkflow", lambda vm: controller)
     monkeypatch.chdir(tmp_path)
     assert Application().start(["github", "configure", "--developer", "developer", "--manager", "manager"]) == 0
-    controller.configure.assert_called_once_with("developer", "manager", 60)
+    controller.configure.assert_called_once_with("developer", "manager", 10)
     assert Application().start(["github", "run", "--once"]) == 0
     controller.action.assert_called_with("run", once=True, job=None, repository=None)
     assert Application().start(["github", "retry", "3"]) == 0
@@ -546,10 +566,10 @@ def test_poll_logs_results_and_unchanged_work_without_issue_content(environment:
         worker.poll()
     messages = caplog.text
     assert "Poll started: developer=@developer repositories=1" in messages
-    assert "found 1 open issues assigned to @developer" in messages
+    assert "eligible=1 newly_eligible=1" in messages
     assert "Queued job=1 issue=owner/project#1" in messages
-    assert "new_or_updated=1 unchanged=0" in messages
-    assert "new_or_updated=0 unchanged=1" in messages
+    assert "investigations=1 newly_queued=1" in messages
+    assert "investigations=1 newly_queued=0" in messages
     assert "queued=1 waiting=0 review=0 failed=0" in messages
     assert "private-task-content" not in messages
 

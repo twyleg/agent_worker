@@ -150,13 +150,25 @@ class GitHubWorkflow:
             check_repository(github, repository, config["manager"])
             print(f"{repository}: full protection policy verified on the host")
 
-    def configure(self, developer: str, manager: str, interval: int, agent_id: str | None = None) -> None:
+    def configure(
+        self,
+        developer: str,
+        manager: str,
+        interval: int,
+        agent_id: str | None = None,
+        reconciliation_interval: int | None = None,
+        notification_overlap: int | None = None,
+    ) -> None:
         validate_identity(developer)
         validate_identity(manager)
         self.upload()
         options = ["configure", "--developer", developer, "--manager", manager, "--interval", str(interval)]
         if agent_id is not None:
             options.extend(["--agent-id", agent_id])
+        if reconciliation_interval is not None:
+            options.extend(["--reconciliation-interval", str(reconciliation_interval)])
+        if notification_overlap is not None:
+            options.extend(["--notification-overlap", str(notification_overlap)])
         self.guest(*options)
         self.guest("install")
         self.vm.ssh('sudo -n loginctl enable-linger "$(id -un)"')

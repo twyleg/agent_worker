@@ -23,6 +23,7 @@ class ReviewGitHub(FakeGitHub):
             "number": 2,
             "state": "open",
             "draft": False,
+            "labels": [],
             "title": "Human feature",
             "body": "Review my code",
             "html_url": "https://github.com/owner/project/pull/2",
@@ -73,7 +74,7 @@ def review_environment(
     git("push", "origin", "HEAD:refs/pull/2/head", cwd=human)
     github = ReviewGitHub(git("rev-parse", "HEAD", cwd=human), git("rev-parse", "main", cwd=local_remote))
     queue = workflow.Queue(tmp_path / "state/queue.sqlite3")
-    worker = workflow.Worker(copy.deepcopy(CONFIG), github, queue)
+    worker = workflow.Worker(dict(CONFIG, reconciliation_interval=0), github, queue)
     yield github, worker, queue, human
     queue.db.close()
 

@@ -144,9 +144,11 @@ You are the project manager and use your personal GitHub account. The developer
 uses a separate machine account authenticated **inside the VM**. Issues and PRs
 hold the conversation and development history; you review and merge the work.
 
-The Python worker uses PyGithub and polls registered repositories every 60 seconds,
-queues open issues assigned to the developer, and runs one unattended `codex exec`
-turn at a time. Polling and queue management do not use AI. Manager replies on an
+The Python worker uses PyGithub to discover open issues assigned to the developer
+globally every 10 seconds, filtering them to registered repositories and the instance's
+agent assignment. It uses incremental, read-only GitHub notifications to identify
+changed issues and pull requests, collects context for affected resources, and runs
+one unattended `codex exec` turn at a time. Polling and queue management do not use AI. Manager replies on an
 issue, PR comments, inline review comments and submitted “Request changes” reviews
 queue another turn. Own replies and comments from other accounts do not trigger
 work. Approval alone does not trigger a turn.
@@ -304,8 +306,10 @@ The worker never merges PRs or directly pushes to the default branch.
 
 For a repository registered with `github add`, create a PR from your own branch
 and request the machine account as a reviewer in GitHub's **Reviewers** sidebar.
-No assigned issue is required for a review request. The worker polls open,
-non-draft PRs for direct requests to that account and adds a **review** task to
+No assigned issue is required for a review request. Notifications and periodic
+reconciliation discover open, non-draft PRs with direct requests to that account
+and matching agent labels. Issue-backed workflow PRs inherit the associated issue's
+assignment. The worker adds a **review** task to
 the same persistent queue used by implementation tasks. It skips PRs authored by
 the machine account itself. The dashboard labels queued/active review work as PR
 reviews; completed review jobs have state `reviewed` in `github status`.
@@ -359,9 +363,10 @@ are preserved; an unchanged dashboard is not restarted.
 
 The footer's **[p] Poll now** control requests an extra GitHub poll. Click the
 top-right pane to focus it and press `p` (or `P`). An idle worker notices the local
-request within approximately one second. This leaves the configured automatic
-interval unchanged, starts no extra worker and coalesces repeated presses into
-one pending poll. During an active task, the poll waits until that task finishes;
+request within approximately one second. This starts no extra worker and coalesces
+repeated presses into one pending poll. It triggers global responsibility discovery
+and notification discovery when GitHub's polling interval permits it. Full
+reconciliation retains its own schedule. During an active task, the poll waits until that task finishes;
 it never interrupts Codex. GitHub rate-limit cooldowns also take precedence.
 
 The dashboard confirms the request and shows **Manual poll queued** while it is
@@ -401,21 +406,34 @@ Guest state lives under `~/.local/state/agent-worker/github/`: `queue.sqlite3`,
 `status.json`, and `runs/JOB_ID/` containing the prompt, result and Codex log.
 Configuration is `~/.config/agent-worker/github.json`.
 
-The worker logs startup/shutdown, every poll and its duration, assigned issue counts
-per repository, new/updated versus unchanged work, queue totals, blocked repository
-checks, task transitions and failures. Task logs identify cloning/synchronization,
-Codex start/end (and the detailed output path), result reuse, pre-publication
-checks, questions awaiting a reply, commits, pushes, PR creation/update and reviewer
-requests. A long-running task emits an activity message once a minute. Polling is
-serial with task execution: the next poll happens after the active task finishes
-and the configured interval elapses.
+The worker logs responsibility and notification discovery durations, eligibility
+changes, relevant notifications, conditional 304 responses, targeted investigations,
+newly queued jobs and reconciliation duration. Its status includes the agent ID,
+effective polling intervals and time of the last successful reconciliation. Task
+logs identify checkout synchronization, Codex execution, publication checks and job
+transitions. Polling is serial with task execution and resumes when the worker is
+available.
 
-There is no lifetime limit on the number of polls. GitHub normally allows 5,000
-authenticated REST requests per hour per user, shared across that user's tokens
-and other API clients, plus secondary burst/content limits. A poll makes multiple
-API requests, and pagination or more issues/PRs increases that count. The default
-60-second interval suits small installations; it is not a guarantee for arbitrary
-repository counts. GitHub Pro does not increase the normal PAT request budget.
+Regular polling uses global assigned issues and read-only notifications with
+per-page conditional requests. Notifications have an independent schedule determined
+by the larger of the configured interval and GitHub's `X-Poll-Interval` header.
+The persistent queue database records responsibility, notification versions,
+a UTC cursor, pending investigations and issue-to-PR associations. On startup and
+every ten minutes, reconciliation checks eligible issue context and open review
+requests across the registered repositories, including changes missed by notifications.
+
+Configure the intervals with `github configure --interval 10
+--reconciliation-interval 600 --notification-overlap 120` alongside the developer
+and manager arguments. The notification overlap is measured in seconds and protects
+activity near cursor boundaries. Existing configurations retain their explicitly
+stored polling interval and receive the new reconciliation and overlap defaults.
+
+GitHub normally allows 5,000 authenticated REST requests per hour per user,
+shared across that user's tokens, Agent Worker instances and other API clients,
+plus secondary limits. A normal idle cycle uses one request per due discovery
+endpoint when each response fits on a single page. Authenticated 304 responses
+do not consume primary quota. Context collection and reconciliation make additional
+requests as needed. GitHub Pro does not increase the normal PAT request budget.
 
 The worker logs the remaining request budget reported by GitHub and includes
 `rate_limit` and `rate_limited_until` in `github status`. When GitHub rate-limits a

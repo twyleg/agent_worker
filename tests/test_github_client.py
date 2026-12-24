@@ -429,20 +429,51 @@ def test_conditional_discovery_caches_each_page_only_after_success() -> None:
     requester.requestJson.side_effect = [
         (200, {"etag": '"a"', "link": '<https://api.github.com/issues?page=2>; rel="next"'}, '[{"number": 1}]'),
         (200, {"etag": '"b"'}, '[{"number": 2}]'),
-        (304, {}, ''),
+        (304, {}, ""),
         (200, {"etag": '"c"'}, '[{"number": 3}]'),
         (200, {"etag": '"d"', "link": '<https://api.github.com/issues?page=2>; rel="next"'}, '[{"number": 4}]'),
         (500, {}, '{"message": "failed"}'),
-        (304, {}, ''),
-        (304, {}, ''),
+        (304, {}, ""),
+        (304, {}, ""),
     ]
     assert [x["number"] for x in github._conditional_pages("/issues", params)] == [1, 2]
     assert [x["number"] for x in github._conditional_pages("/issues", params)] == [1, 3]
     assert requester.requestJson.call_args_list[2].kwargs["headers"] == {"If-None-Match": '"a"'}
     assert requester.requestJson.call_args_list[3].kwargs["headers"] == {"If-None-Match": '"b"'}
     from github import GithubException
+
     with pytest.raises(GithubException):
         github._conditional_pages("/issues", params)
     assert [x["number"] for x in github._conditional_pages("/issues", params)] == [1, 3]
     assert requester.requestJson.call_args_list[6].kwargs["headers"] == {"If-None-Match": '"a"'}
     assert requester.requestJson.call_args_list[7].kwargs["headers"] == {"If-None-Match": '"c"'}
+
+
+def test_notifications_use_exact_query_cache_and_dynamic_poll_interval() -> None:
+    github = client.GitHub("synthetic-token")
+    requester = Mock()
+    github.client = Mock(requester=requester)
+    since = "2026-12-24T12:00:00Z"
+    requester.requestJson.side_effect = [
+        (
+            200,
+            {"last-modified": "Thu, 24 Dec 2026 12:00:00 GMT", "x-poll-interval": "45", "link": '<https://api.github.com/notifications?page=2>; rel="next"'},
+            '[{"id": "1"}]',
+        ),
+        (200, {"etag": '"two"', "x-poll-interval": "45"}, '[{"id": "2"}]'),
+        (304, {"x-poll-interval": "90"}, ""),
+        (304, {"x-poll-interval": "90"}, ""),
+        (200, {"x-poll-interval": "15"}, "[]"),
+    ]
+    assert [item["id"] for item in github.get_updated_notifications(since)] == ["1", "2"]
+    assert github.notification_poll_interval == 45
+    assert [item["id"] for item in github.get_updated_notifications(since)] == ["1", "2"]
+    assert github.notification_poll_interval == 90
+    assert requester.requestJson.call_args_list[2].kwargs["headers"] == {"If-Modified-Since": "Thu, 24 Dec 2026 12:00:00 GMT"}
+    assert requester.requestJson.call_args_list[3].kwargs["headers"] == {"If-None-Match": '"two"'}
+    assert github.get_updated_notifications("2026-12-24T12:01:00Z") == []
+    assert requester.requestJson.call_args.kwargs["headers"] == {}
+    assert requester.requestJson.call_args.kwargs["parameters"]["all"] == "true"
+    assert github.notification_poll_interval == 15
+    assert github.discovery_requests == 5
+    assert github.not_modified == 2
