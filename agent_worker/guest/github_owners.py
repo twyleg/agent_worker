@@ -108,25 +108,19 @@ class CodeOwners:
                 return effective
         raise RuntimeError("CODEOWNERS needs a '*' rule covering every path")
 
-    def primary_coverage(self, manager: str, developer: str = "", teams: dict[str, set[str]] | None = None) -> None:
+    def check_coverage(self, developer: str = "") -> None:
         for pattern, _, owners in self.effective_rules():
-            if developer and developer.lower() in owners:
+            if not owners:
+                raise RuntimeError(f"CODEOWNERS pattern {pattern!r} must specify a code owner")
+            if developer.lower() in owners:
                 raise RuntimeError(f"CODEOWNERS pattern {pattern!r} includes the developer @{developer}")
-            if manager.lower() in owners:
-                continue
-            candidates = {owner for owner in owners if "/" in owner}
-            if candidates and (teams is None or any(manager.lower() in teams.get(owner, set()) for owner in candidates)):
-                continue
-            raise RuntimeError(f"CODEOWNERS pattern {pattern!r} must include fallback reviewer @{manager}")
 
-    def verify(self, github: GitHub, repo: str, manager: str, developer: str) -> None:
-        self.primary_coverage(manager, developer)
+    def verify(self, github: GitHub, repo: str, developer: str) -> None:
+        self.check_coverage(developer)
         owners = set().union(*(owners for _, _, owners in self.effective_rules()))
-        teams: dict[str, set[str]] = {}
         for owner in sorted(owners):
             if "/" in owner:
-                teams[owner] = team_members(github, repo, owner)
-                if developer.lower() in teams[owner]:
+                if developer.lower() in team_members(github, repo, owner):
                     raise RuntimeError(f"CODEOWNERS team @{owner} includes the developer @{developer}")
             else:
                 try:
@@ -135,7 +129,6 @@ class CodeOwners:
                     raise RuntimeError(f"Host could not verify @{owner}'s access to {repo}; check host token Metadata access. {error}") from error
                 if permission not in WRITE_PERMISSIONS:
                     raise RuntimeError(f"CODEOWNERS owner @{owner} needs Write access or higher to {repo}")
-        self.primary_coverage(manager, developer, teams)
 
     def owners_for(self, path: str) -> frozenset[str]:
         for _, matcher, owners in reversed(self.rules):

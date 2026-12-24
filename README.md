@@ -212,14 +212,14 @@ access. In each repository, provide a catch-all CODEOWNERS rule on the default b
 any existing `main` or `master` branch:
 
 ```text
-* @primary-manager
+* @code-owner
 ```
 
 GitHub uses the first file it finds in this order: `.github/CODEOWNERS`,
 `CODEOWNERS`, `docs/CODEOWNERS`. The last matching rule controls each path.
-Every rule that can override the catch-all must retain the primary manager as an
-eligible fallback owner. The developer account must never own any path, including
-through a team. Listed users need Write access or higher. Teams must be visible,
+Every rule that can override the catch-all must specify at least one code owner.
+The developer account must never own any path, including through a team. Listed
+users need Write access or higher. Teams must be visible,
 have Write access, and have memberships the host can verify. If team metadata is
 unavailable, check the host token's organization Members read permission.
 Save these settings in GitHub before registering the repository.

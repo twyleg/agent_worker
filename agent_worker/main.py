@@ -181,7 +181,7 @@ class Application(SubcommandApplication):
         add = self.add_subcommand(
             command="github add",
             help="Verify protection and register a repository",
-            description="Verify required manager approval using the host token, then accept the developer invitation and register in the guest.",
+            description="Verify branch protection and code owner coverage using the host token, then accept the developer invitation and register in the guest.",
             handler=cast(Command.Handler, lambda args: GitHubWorkflow(self.vm).add(args.repository, args.invite, args.developer)),
         )
         add.parser.add_argument("repository", help="OWNER/REPO")

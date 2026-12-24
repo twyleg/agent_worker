@@ -301,7 +301,7 @@ def select_reviewer(github: GitHub, config: dict[str, Any], repo: str, base: str
     preferred = context["issue_author"]
     authorization = Authorization(github, config["developer"])
     owners = github_owners.CodeOwners(github_owners.read_owners(github, repo, base))
-    owners.primary_coverage(manager, config["developer"])
+    owners.check_coverage(config["developer"])
     if not authorization.allows(repo, manager):
         raise RuntimeError(f"{repo}: fallback reviewer @{manager} must have Write access")
     teams: dict[str, set[str]] = {}
@@ -317,7 +317,6 @@ def select_reviewer(github: GitHub, config: dict[str, Any], repo: str, base: str
             raise RuntimeError(f"CODEOWNERS team @{team} includes the developer @{config['developer']}")
         teams[team] = members
 
-    owners.primary_coverage(manager, config["developer"], teams)
     reason = "issue author does not own every changed path or team membership could not be verified"
     try:
         if authorization.allows(repo, preferred):

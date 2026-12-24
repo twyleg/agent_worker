@@ -15,7 +15,7 @@ from agent_worker.guest.github_workflow import validate_identity, validate_repo
 from agent_worker.vm import GUEST_DIR, VM
 
 
-def protection_problems(protection: dict[str, Any], owners: str, manager: str) -> list[str]:
+def protection_problems(protection: dict[str, Any], owners: str) -> list[str]:
     problems = []
     reviews = protection.get("required_pull_request_reviews") or {}
     if reviews.get("required_approving_review_count", 0) < 1:
@@ -30,13 +30,13 @@ def protection_problems(protection: dict[str, Any], owners: str, manager: str) -
         if (protection.get(field) or {}).get("enabled"):
             problems.append(f"disable {field}")
     try:
-        CodeOwners(owners).primary_coverage(manager)
+        CodeOwners(owners).check_coverage()
     except RuntimeError as error:
         problems.append(str(error))
     return problems
 
 
-def check_repository(github: GitHub, repo: str, manager: str, developer: str) -> dict[str, Any]:
+def check_repository(github: GitHub, repo: str, developer: str) -> dict[str, Any]:
     """Fail closed when protection cannot be verified. No settings are modified."""
     try:
         metadata: dict[str, Any] = github.api(f"repos/{repo}")
@@ -66,7 +66,7 @@ def check_repository(github: GitHub, repo: str, manager: str, developer: str) ->
                 f"Create a classic branch protection rule for '{branch}' at https://github.com/{repo}/settings/branches "
                 f"requiring pull requests, code owner approval and stale approval dismissal; "
                 f"disable force pushes/deletions. "
-                f"The effective CODEOWNERS file must cover every path and include @{manager}. "
+                "The effective CODEOWNERS file must cover every path. "
                 "The host check verifies policy; it does not create protection rules."
             )
         try:
@@ -83,10 +83,10 @@ def check_repository(github: GitHub, repo: str, manager: str, developer: str) ->
             ) from error
         try:
             owners = read_owners(github, repo, branch)
-            problems = protection_problems(protection, owners, manager)
+            problems = protection_problems(protection, owners)
             if problems:
                 raise RuntimeError("; ".join(problems))
-            CodeOwners(owners).verify(github, repo, manager, developer)
+            CodeOwners(owners).verify(github, repo, developer)
             errors = github.api(f"repos/{repo}/codeowners/errors?ref={ref}")["errors"]
             if errors:
                 first = errors[0]
@@ -137,7 +137,7 @@ class GitHubWorkflow:
         github = GitHub()
         self.authenticate_manager(github, config)
         for repository in config["repositories"]:
-            check_repository(github, repository, config["manager"], config["developer"])
+            check_repository(github, repository, config["developer"])
             print(f"{repository}: full protection policy verified on the host")
 
     def configure(self, developer: str, manager: str, interval: int) -> None:
@@ -176,7 +176,7 @@ class GitHubWorkflow:
             raise ValueError("--developer must match the configured machine account")
         github = GitHub()
         self.authenticate_manager(github, config)
-        check_repository(github, repository, config["manager"], config["developer"])
+        check_repository(github, repository, config["developer"])
         print(f"{repository}: full protection policy verified on the host")
         if invite:
             github.api(f"repos/{repository}/collaborators/{developer}", "PUT", {"permission": "push"})

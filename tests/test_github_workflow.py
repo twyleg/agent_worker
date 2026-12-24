@@ -124,13 +124,13 @@ def test_queue_coalesces_and_survives_restart(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("field", ["require_code_owner_reviews", "dismiss_stale_reviews", "required_approving_review_count"])
-def test_protection_requires_reviews_and_fallback_manager(field: str) -> None:
-    assert host.protection_problems(PROTECTION, "# owners\n* @manager", "manager") == []
+def test_protection_requires_reviews_and_owner_coverage(field: str) -> None:
+    assert host.protection_problems(PROTECTION, "# owners\n* @manager") == []
     protection = copy.deepcopy(PROTECTION)
     protection["required_pull_request_reviews"][field] = False
-    assert host.protection_problems(protection, "* @manager", "manager")
-    for owners in ("", "* @someone", "* @manager\n/docs @someone"):
-        assert host.protection_problems(PROTECTION, owners, "manager")
+    assert host.protection_problems(protection, "* @manager")
+    for owners in ("", "*", "* @someone\n/docs"):
+        assert host.protection_problems(PROTECTION, owners)
 
 
 def test_protection_rejects_pr_bypass_force_and_delete() -> None:
@@ -139,7 +139,7 @@ def test_protection_rejects_pr_bypass_force_and_delete() -> None:
     protection["allow_force_pushes"]["enabled"] = True
     protection["allow_deletions"]["enabled"] = True
     protection["required_pull_request_reviews"]["bypass_pull_request_allowances"] = {"users": [{"login": "developer"}]}
-    assert len(host.protection_problems(protection, "* @manager", "manager")) == 3
+    assert len(host.protection_problems(protection, "* @manager")) == 3
 
 
 def test_poll_ignores_own_replies_and_third_party_comments(environment: Any) -> None:
@@ -440,7 +440,7 @@ def test_unprotected_branch_reports_setup_instead_of_token_error(environment: An
     items = github.items
     monkeypatch.setattr(github, "items", lambda path: [{"name": "master", "protected": False}] if path.endswith("/branches") else items(path))
     with pytest.raises(RuntimeError, match="master: GitHub reports this branch is unprotected") as error:
-        host.check_repository(github, "owner/project", "manager", "developer")
+        host.check_repository(github, "owner/project", "developer")
     assert "https://github.com/owner/project/settings/branches" in str(error.value)
 
 
@@ -455,7 +455,7 @@ def test_host_protection_404_explains_permissions_and_classic_rules(environment:
 
     monkeypatch.setattr(github, "api", api)
     with pytest.raises(RuntimeError, match="cannot read classic branch protection") as error:
-        host.check_repository(github, "owner/project", "manager", "developer")
+        host.check_repository(github, "owner/project", "developer")
     message = str(error.value)
     assert "rule is absent or the credential cannot read it" in message
     assert "ruleset-only protection is not supported" in message
@@ -498,7 +498,7 @@ def test_guest_only_observes_protected_flag_after_host_verification(environment:
     worker.poll()
     assert not worker.errors and queue.next() is not None
     with pytest.raises(RuntimeError, match="approving review"):
-        host.check_repository(github, "owner/project", "manager", "developer")
+        host.check_repository(github, "owner/project", "developer")
 
 
 def test_guest_removes_retired_policy_token_without_exposing_it(environment: Any, capsys: pytest.CaptureFixture[str]) -> None:
@@ -645,7 +645,7 @@ def test_host_404_reports_the_failed_setup_stage(environment: Any, monkeypatch: 
 
         monkeypatch.setattr(github, "api", api)
     with pytest.raises(RuntimeError) as error:
-        host.check_repository(github, "owner/project", "manager", "developer")
+        host.check_repository(github, "owner/project", "developer")
     assert expected in str(error.value)
     assert "HTTP 404" in str(error.value)
 
@@ -654,7 +654,7 @@ def test_host_404_reports_the_failed_setup_stage(environment: Any, monkeypatch: 
 def test_protection_allows_administrator_bypass(enforce_admins: bool | None) -> None:
     protection = copy.deepcopy(PROTECTION)
     protection["enforce_admins"] = {"enabled": enforce_admins} if enforce_admins is not None else None
-    assert host.protection_problems(protection, "* @manager", "manager") == []
+    assert host.protection_problems(protection, "* @manager") == []
 
 
 def test_pending_review_does_not_queue_work_but_submission_does(environment: Any, caplog: pytest.LogCaptureFixture) -> None:
@@ -935,13 +935,13 @@ def test_implementation_cannot_add_codeowners(environment: Any, local_remote: Pa
 def test_multiple_owners_and_last_matching_rule(environment: Any) -> None:
     github, _, _ = environment
     github.permissions.update(writer="write", maintainer="maintain")
-    github.owners = "* @manager @writer\n/docs/ @manager @maintainer\ndocs/* @manager @writer # direct files only"
-    host.check_repository(github, "owner/project", "manager", "developer")
+    github.owners = "* @writer @maintainer\n/docs/ @maintainer\ndocs/* @writer # direct files only"
+    host.check_repository(github, "owner/project", "developer")
     policies = workflow.github_owners.CodeOwners(github.owners)
-    assert policies.owners_for("docs/direct.md") == {"manager", "writer"}
-    assert policies.owners_for("docs/nested/readme.md") == {"manager", "maintainer"}
-    assert policies.owners_for("Docs/direct.md") == {"manager", "writer"}
-    assert policies.owners_for("sibling/src.py") == {"manager", "writer"}
+    assert policies.owners_for("docs/direct.md") == {"writer"}
+    assert policies.owners_for("docs/nested/readme.md") == {"maintainer"}
+    assert policies.owners_for("Docs/direct.md") == {"writer", "maintainer"}
+    assert policies.owners_for("sibling/src.py") == {"writer", "maintainer"}
 
 
 @pytest.mark.parametrize(
@@ -949,7 +949,6 @@ def test_multiple_owners_and_last_matching_rule(environment: Any) -> None:
     [
         "* @manager @developer",
         "* @manager\n/docs/",
-        "* @manager\n/docs/ @writer",
         "docs/* @manager",
         "* @manager @reader",
         "* @manager\n[abc] @manager",
@@ -961,7 +960,7 @@ def test_host_rejects_unverifiable_or_unsafe_owners(environment: Any, config: st
     github.permissions.update(writer="write", reader="read")
     github.owners = config
     with pytest.raises(RuntimeError, match="CODEOWNERS verification failed"):
-        host.check_repository(github, "owner/project", "manager", "developer")
+        host.check_repository(github, "owner/project", "developer")
 
 
 @pytest.mark.parametrize("members", [[{"login": "developer"}], RuntimeError("organization membership unavailable")])
@@ -979,7 +978,7 @@ def test_host_verifies_developer_is_not_in_codeowner_team(environment: Any, monk
 
     monkeypatch.setattr(github, "items", team_items)
     with pytest.raises(RuntimeError, match="CODEOWNERS verification failed"):
-        host.check_repository(github, "owner/project", "manager", "developer")
+        host.check_repository(github, "owner/project", "developer")
 
 
 def test_codeowners_location_precedence_and_unsafe_entry() -> None:
@@ -1010,7 +1009,7 @@ def test_codeowners_location_precedence_and_unsafe_entry() -> None:
     "author,config,paths,reviewer",
     [
         ("manager", "* @manager @writer", ["hello.py"], "manager"),
-        ("writer", "* @manager @writer", ["hello.py"], "writer"),
+        ("writer", "* @writer", ["hello.py"], "writer"),
         ("writer", "* @manager", ["hello.py"], "manager"),
         ("writer", "* @manager @writer\n/docs/ @manager", ["hello.py", "docs/readme.md"], "manager"),
         ("writer", "* @manager @owner/team", ["hello.py"], "manager"),
@@ -1086,7 +1085,7 @@ def test_host_rejects_github_codeowners_diagnostics(environment: Any, monkeypatc
 
     monkeypatch.setattr(github, "api", diagnostics)
     with pytest.raises(RuntimeError, match="Invalid owner in CODEOWNERS at line 2"):
-        host.check_repository(github, "owner/project", "manager", "developer")
+        host.check_repository(github, "owner/project", "developer")
 
 
 @pytest.mark.parametrize("has_unpublished_output", [False, True])
@@ -1128,6 +1127,6 @@ def test_visible_team_owners_can_supply_both_reviewers(environment: Any, monkeyp
         return items(path)
 
     monkeypatch.setattr(github, "items", team_items)
-    host.check_repository(github, "owner/project", "manager", "developer")
+    host.check_repository(github, "owner/project", "developer")
     assert workflow.select_reviewer(github, CONFIG, "owner/project", "main", {"issue_author": "writer"}, ["file.py"]) == "writer"
     assert workflow.select_reviewer(github, CONFIG, "owner/project", "main", {"issue_author": "former"}, ["file.py"]) == "manager"

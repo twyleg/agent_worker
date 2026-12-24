@@ -158,9 +158,9 @@ worker.
 Use ``--manager`` to configure the primary manager for host-side administration
 and fallback review. An optional CODEOWNERS rule such as
 ``* @primary-manager @additional-manager`` lets both users approve covered
-changes. The primary manager must own every path, and the developer account
-must never be a code owner. Run ``agent_worker github check`` to verify repository
-protection and ownership.
+changes. The catch-all rule and any rules that can override it must specify
+at least one code owner. The developer account must never be a code owner.
+Run ``agent_worker github check`` to verify repository protection and ownership.
 
 The worker requests the original issue author if they still have Write access
 or higher and own every changed path. Otherwise it requests the primary manager.
