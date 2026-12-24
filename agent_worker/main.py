@@ -165,10 +165,11 @@ class Application(SubcommandApplication):
             command="github configure",
             help="Install the opt-in GitHub worker in the guest",
             description="Set the team identities, install the guest Python environment and user service; polling stays disabled.",
-            handler=cast(Command.Handler, lambda args: GitHubWorkflow(self.vm).configure(args.developer, args.manager, args.interval)),
+            handler=cast(Command.Handler, lambda args: GitHubWorkflow(self.vm).configure(args.developer, args.manager, args.interval, **({"agent_id": args.agent_id} if args.agent_id is not None else {}))),
         )
         configure.parser.add_argument("--developer", required=True, help="Machine account GitHub username")
         configure.parser.add_argument("--manager", required=True, help="Your GitHub username and required reviewer")
+        configure.parser.add_argument("--agent-id", help="Instance assignment label ID")
         configure.parser.add_argument("--interval", type=int, default=60, help="Poll interval in seconds (minimum 30)")
         login = self.add_subcommand(
             command="github login",

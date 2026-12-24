@@ -103,6 +103,9 @@ def load_config() -> dict[str, Any]:
     if not CONFIG.exists():
         raise RuntimeError("Configure the GitHub workflow first: agent_worker github configure")
     config: dict[str, Any] = json.loads(CONFIG.read_text())
+    agent_id = config.get("agent_id")
+    if agent_id is not None and (not isinstance(agent_id, str) or not agent_id.strip() or agent_id != agent_id.strip()):
+        raise ValueError("Agent ID must be a nonempty string without surrounding whitespace")
     validate_identity(config["developer"])
     validate_identity(config["manager"])
     if config["developer"].lower() == config["manager"].lower():
@@ -367,6 +370,7 @@ class Worker:
                 "errors": self.errors.copy(),
                 "last_poll": self.last_poll,
                 "developer": self.config["developer"],
+                "agent_id": self.config.get("agent_id"),
                 "repositories": list(self.config["repositories"]),
                 "rate_limit": getattr(self.github, "rate_limits", None),
                 "rate_limited_until": getattr(self.github, "retry_at", 0),
@@ -398,6 +402,7 @@ class Worker:
 
     def poll(self) -> None:
         started = time.monotonic()
+        LOGGER.info("Agent assignment: %s", self.config.get("agent_id") or "default")
         LOGGER.info("Poll started: developer=@%s repositories=%s", self.config["developer"], len(self.config["repositories"]))
         LOGGER.info("Registered repositories being polled: %s", ", ".join(self.config["repositories"]) or "none")
         if not self.config["repositories"]:
@@ -409,7 +414,7 @@ class Worker:
             try:
                 LOGGER.info("Polling repository=%s: checking developer access and protected branches", repo)
                 check_repository(self.github, repo)
-                issues = self.github.items(f"repos/{repo}/issues?state=open&assignee={self.config['developer']}")
+                issues = [issue for issue in self.github.items(f"repos/{repo}/issues?state=open&assignee={self.config['developer']}") if github_review.matches_agent(issue.get("labels", []), self.config.get("agent_id"))]
                 assigned = [issue["number"] for issue in issues if "pull_request" not in issue]
                 new_tasks = unchanged = closed_prs = 0
                 LOGGER.info("Repository=%s: found %s open issues assigned to @%s", repo, len(assigned), self.config["developer"])
@@ -488,7 +493,7 @@ class Worker:
         if repo not in self.config["repositories"]:
             return None
         issue = self.github.api(f"repos/{repo}/issues/{number}")
-        if issue["state"] != "open" or self.config["developer"].lower() not in [user["login"].lower() for user in issue["assignees"]]:
+        if issue["state"] != "open" or self.config["developer"].lower() not in [user["login"].lower() for user in issue["assignees"]] or not github_review.matches_agent(issue.get("labels", []), self.config.get("agent_id")):
             return None
         context = collect_context(self.github, self.config, repo, issue)
         pull = context["pull_request"]
@@ -805,6 +810,7 @@ def main(argv: list[str] | None = None) -> None:
     configure.add_argument("--developer", required=True)
     configure.add_argument("--manager", required=True)
     configure.add_argument("--interval", type=int, default=60)
+    configure.add_argument("--agent-id")
     add = actions.add_parser("add")
     add.add_argument("repository")
     remove = actions.add_parser("remove")
@@ -843,7 +849,7 @@ def main(argv: list[str] | None = None) -> None:
         os.execv(str(python), [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
     if args.action == "config":
         config = load_config()
-        print(json.dumps({key: config[key] for key in ("developer", "manager", "interval", "repositories")}))
+        print(json.dumps({key: config[key] for key in ("developer", "manager", "interval", "repositories", "agent_id") if key in config}))
         return
     if args.action == "status":
         print(json.dumps(status(), indent=2))
@@ -867,6 +873,10 @@ def main(argv: list[str] | None = None) -> None:
     with exclusive(STATE / "worker.lock"):
         if args.action == "configure":
             config = {"developer": validate_identity(args.developer), "manager": validate_identity(args.manager), "interval": args.interval, "repositories": []}
+            if args.agent_id is not None:
+                if not args.agent_id.strip() or args.agent_id != args.agent_id.strip():
+                    raise ValueError("Agent ID must be a nonempty string without surrounding whitespace")
+                config["agent_id"] = args.agent_id
             if CONFIG.exists():
                 previous = load_config()
                 if previous["developer"].lower() != args.developer.lower() or previous["manager"].lower() != args.manager.lower():

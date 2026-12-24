@@ -1,5 +1,11 @@
 # Agent Worker
 
+GitHub workflow instances can be configured with `github configure --agent-id ID`.
+They process issues and standalone review requests labelled `assigned_agent:ID`;
+an instance without an ID processes resources without any `assigned_agent:` label.
+Use distinct agent IDs for independently running instances sharing a GitHub account.
+Multiple assignment labels are ambiguous and are rejected.
+
 Manage a disposable **Xubuntu 26.04 LTS Minimal** VM on an **Arch Linux** host
 using QEMU/KVM and libvirt. The guest gives Codex full control of an isolated
 development environment, with a lightweight Xfce desktop and a persistent tmux
