@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import quote
 
 from agent_worker.guest.github_client import GitHub, RateLimitError, prompt_token, save_token
-from agent_worker.guest.github_workflow import validate_identity, validate_repo
+from agent_worker.guest.github_workflow import validate_identity, validate_repo, validate_poll_config
 from agent_worker.vm import GUEST_DIR, VM
 
 
@@ -150,11 +150,30 @@ class GitHubWorkflow:
             check_repository(github, repository, config["manager"])
             print(f"{repository}: full protection policy verified on the host")
 
-    def configure(self, developer: str, manager: str, interval: int) -> None:
+    def configure(
+        self, developer: str, manager: str, interval: int = 10, agent_id: str | None = None, reconciliation_interval: int = 600, notification_overlap: int = 60
+    ) -> None:
         validate_identity(developer)
         validate_identity(manager)
+        validate_poll_config(
+            dict(interval=interval, agent_id=agent_id, reconciliation_interval=reconciliation_interval, notification_overlap=notification_overlap)
+        )
         self.upload()
-        self.guest("configure", "--developer", developer, "--manager", manager, "--interval", str(interval))
+        options = [
+            "--developer",
+            developer,
+            "--manager",
+            manager,
+            "--interval",
+            str(interval),
+            "--reconciliation-interval",
+            str(reconciliation_interval),
+            "--notification-overlap",
+            str(notification_overlap),
+        ]
+        if agent_id is not None:
+            options.extend(["--agent-id", agent_id])
+        self.guest("configure", *options)
         self.guest("install")
         self.vm.ssh('sudo -n loginctl enable-linger "$(id -un)"')
         print("Configured. Authenticate the machine account with: agent_worker github login")

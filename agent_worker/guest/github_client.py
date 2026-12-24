@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import copy
 import getpass
+import json
+import logging
 import os
+import re
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 DEPENDENCY = "PyGithub~=2.10.0"
@@ -52,6 +56,25 @@ class RateLimitError(RuntimeError):
     """No API calls may be made before the client's retry_at epoch."""
 
 
+def matches_agent(resource: dict[str, Any], agent_id: str | None) -> bool:
+    labels = resource.get("labels")
+    if not isinstance(labels, list):
+        raise ValueError("GitHub resource is missing assignment labels")
+    assignments = set()
+    for label in labels:
+        name = label.get("name") if isinstance(label, dict) else label
+        if not isinstance(name, str):
+            raise ValueError("GitHub returned an invalid assignment label")
+        if name.startswith("assigned_agent:"):
+            assignments.add(name)
+    if len(assignments) > 1:
+        logging.getLogger("agent_worker.github_workflow").warning(
+            "Ambiguous agent assignment on resource %s (agent=%s)", resource.get("html_url") or resource.get("number"), agent_id or "default"
+        )
+        return False
+    return not assignments if agent_id is None else assignments == {f"assigned_agent:{agent_id}"}
+
+
 def snapshot(value: Any) -> dict[str, Any]:
     from github.GithubObject import GithubObject
 
@@ -64,9 +87,9 @@ def snapshot(value: Any) -> dict[str, Any]:
 class GitHub:
     """Keep workflow snapshots as JSON while using PyGithub's public object API.
 
-    Each call loads fresh objects so cached SDK properties cannot hide assignment,
-    protection or review changes between the initial and pre-publication checks.
-    PyGithub handles list pagination and typed HTTP exceptions.
+    Workflow operations load fresh objects for assignment, protection and review
+    checks. Discovery collections use conditional requests scoped to this client.
+    PyGithub handles the HTTP transport and typed HTTP exceptions.
     """
 
     def __init__(self, token: str | None = None) -> None:
@@ -76,8 +99,17 @@ class GitHub:
         self.retry_at = 0.0
         self.rate_limits: dict[str, int] | None = None
         self.backoff = 0
+        self.discovery_cache: dict[str, tuple[dict[str, Any], dict[int, tuple[list[dict[str, Any]], dict[str, str]]]]] = {}
+        self.cache_requester = self.client.requester
+        self.notification_interval: int | None = None
+        self.notification_polled_at = 0.0
+        self.discovery_requests = 0
+        self.not_modified = 0
 
     def api(self, path: str, method: str = "GET", body: Any = None, pages: bool = False) -> Any:
+        return self._request(path, method, lambda: self._api(path, method, body or {}, pages))
+
+    def _request(self, path: str, method: str, operation: Callable[[], Any]) -> Any:
         from github import GithubException, RateLimitExceededException
         from requests import RequestException
 
@@ -87,9 +119,16 @@ class GitHub:
         if self.retry_at > now:
             raise RateLimitError(f"GitHub API rate limited; retry after {self.retry_at:.0f} (in {self.retry_at - now:.0f}s)")
         try:
-            result = self._api(path, method, body or {}, pages)
-            remaining, limit = self.client.rate_limiting
-            self.rate_limits = {"remaining": remaining, "limit": limit, "reset": self.client.rate_limiting_resettime}
+            result = operation()
+            # The Requester already tracks these response headers. The high-level
+            # properties can call /rate_limit when headers are unavailable.
+            requester = self.client.requester
+            remaining, limit = requester.rate_limiting
+            reset = requester.rate_limiting_resettime
+            if limit >= 0 and reset > 0:
+                self.rate_limits = {"remaining": remaining, "limit": limit, "reset": reset}
+                if remaining == 0 and reset > now:
+                    self.retry_at = max(self.retry_at, reset + 1)
             self.backoff = 0
             return result
         except GithubException as error:
@@ -118,12 +157,97 @@ class GitHub:
                 ) from None
             # Identify the logical operation, excluding query strings, request
             # bodies and headers, which can contain task data or credentials.
-            operation = urlsplit(path).path
+            endpoint = urlsplit(path).path
             raise RuntimeError(
-                f"GitHub operation {method} /{operation} failed (HTTP {error.status}); check token permissions and repository settings"
+                f"GitHub operation {method} /{endpoint.lstrip('/')} failed (HTTP {error.status}); check token permissions and repository settings"
             ) from None
         except RequestException:
             raise RuntimeError("GitHub API connection failed; check connectivity and retry") from None
+
+    def get_assigned_issues(self) -> list[dict[str, Any]]:
+        return self._collection("/issues", {"filter": "assigned", "state": "open", "per_page": 100})
+
+    def get_updated_notifications(self, since: str) -> list[dict[str, Any]]:
+        return self._collection("/notifications", {"all": "true", "per_page": 100, "since": since})
+
+    def _collection(self, path: str, parameters: dict[str, Any]) -> list[dict[str, Any]]:
+        # A client belongs to one authenticated credential. Keep only the latest
+        # complete response per endpoint, keyed by its exact query and page.
+        # No response survives replacement of the authenticated Requester.
+        if self.cache_requester is not self.client.requester:
+            self.discovery_cache.clear()
+            self.cache_requester = self.client.requester
+        previous_parameters, previous_pages = self.discovery_cache.get(path, ({}, {}))
+        if previous_parameters != parameters:
+            previous_pages = {}
+        pages: dict[int, tuple[list[dict[str, Any]], dict[str, str]]] = {}
+        result: list[dict[str, Any]] = []
+        page = 1
+        while page not in pages:
+            cached = previous_pages.get(page)
+            validators = {}
+            if cached:
+                if cached[1].get("etag"):
+                    validators["If-None-Match"] = cached[1]["etag"]
+                elif cached[1].get("last-modified"):
+                    validators["If-Modified-Since"] = cached[1]["last-modified"]
+
+            def fetch() -> tuple[int, dict[str, str], str]:
+                from github.Requester import Requester
+
+                self.discovery_requests += 1
+                if path == "/notifications":
+                    self.notification_polled_at = time.time()
+                try:
+                    status, raw_headers, body = self.client.requester.requestJson("GET", path, parameters=dict(parameters, page=page), headers=validators)
+                finally:
+                    if path == "/notifications":
+                        self.notification_polled_at = time.time()
+                headers = {key.lower(): value for key, value in raw_headers.items()}
+                if path == "/notifications" and "x-poll-interval" in headers:
+                    try:
+                        self.notification_interval = max(0, int(headers["x-poll-interval"]))
+                    except (ValueError, TypeError):
+                        pass
+                if status not in (200, 304):
+                    try:
+                        data = json.loads(body or "{}")
+                    except ValueError:
+                        data = {}
+                    if not isinstance(data, dict) or not isinstance(data.get("message", ""), str):
+                        data = {}
+                    raise Requester.createException(status, headers, data)
+                return status, headers, body
+
+            conditional = bool(validators)
+            status, headers, body = self._request(path, "GET", fetch)
+            if status == 304:
+                if not cached or not conditional:
+                    raise RuntimeError("GitHub returned 304 without a cached collection page")
+                self.not_modified += 1
+                items, old_headers = cached
+                headers = dict(old_headers, **headers)
+            else:
+                items = json.loads(body)
+                if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                    raise RuntimeError("GitHub returned an incomplete collection response")
+            pages[page] = (items, {key: value for key, value in headers.items() if key in ("etag", "last-modified", "link")})
+            result.extend(items)
+            next_link = re.search(r'<([^>]+)>;\s*rel="next"', headers.get("link", ""))
+            if not next_link:
+                # A formerly last, completely full page can acquire a next page
+                # whose existence is not reflected in the cached body's ETag.
+                if status == 304 and len(items) == parameters["per_page"]:
+                    page += 1
+                    continue
+                self.discovery_cache[path] = (parameters.copy(), pages)
+                return copy.deepcopy(result)
+            next_url = urlsplit(next_link.group(1))
+            next_page = parse_qs(next_url.query).get("page", [])
+            if len(next_page) != 1 or not next_page[0].isdigit() or int(next_page[0]) != page + 1:
+                raise RuntimeError("GitHub returned an invalid pagination link")
+            page = int(next_page[0])
+        raise RuntimeError("GitHub returned a circular pagination link")
 
     def items(self, path: str) -> list[dict[str, Any]]:
         return self.api(path, pages=True)  # type: ignore[no-any-return]

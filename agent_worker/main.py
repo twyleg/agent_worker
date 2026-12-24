@@ -165,11 +165,19 @@ class Application(SubcommandApplication):
             command="github configure",
             help="Install the opt-in GitHub worker in the guest",
             description="Set the team identities, install the guest Python environment and user service; polling stays disabled.",
-            handler=cast(Command.Handler, lambda args: GitHubWorkflow(self.vm).configure(args.developer, args.manager, args.interval)),
+            handler=cast(
+                Command.Handler,
+                lambda args: GitHubWorkflow(self.vm).configure(
+                    args.developer, args.manager, args.interval, args.agent_id, args.reconciliation_interval, args.notification_overlap
+                ),
+            ),
         )
         configure.parser.add_argument("--developer", required=True, help="Machine account GitHub username")
         configure.parser.add_argument("--manager", required=True, help="Your GitHub username and required reviewer")
-        configure.parser.add_argument("--interval", type=int, default=60, help="Poll interval in seconds (minimum 30)")
+        configure.parser.add_argument("--interval", type=int, default=10, help="Responsibility poll interval in seconds")
+        configure.parser.add_argument("--agent-id", help="Instance assignment ID (default: unlabelled issues and PRs)")
+        configure.parser.add_argument("--reconciliation-interval", type=int, default=600, help="Full reconciliation interval in seconds")
+        configure.parser.add_argument("--notification-overlap", type=int, default=60, help="Notification cursor overlap in seconds")
         login = self.add_subcommand(
             command="github login",
             help="Save a GitHub token for the guest or host",

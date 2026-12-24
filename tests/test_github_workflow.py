@@ -16,7 +16,6 @@ from agent_worker.github import GitHubWorkflow
 from agent_worker import github as host
 from agent_worker.main import Application
 
-
 CONFIG: dict[str, Any] = {"developer": "developer", "manager": "manager", "interval": 30, "repositories": ["owner/project"]}
 PROTECTION: dict[str, Any] = {
     "required_pull_request_reviews": {"required_approving_review_count": 1, "require_code_owner_reviews": True, "dismiss_stale_reviews": True},
@@ -35,6 +34,8 @@ class FakeGitHub(workflow.GitHub):
             "state": "open",
             "html_url": "https://github.com/owner/project/issues/1",
             "assignees": [{"login": "developer"}],
+            "labels": [],
+            "repository": {"full_name": "owner/project"},
         }
         self.comments: dict[int, list[dict[str, Any]]] = {1: [], 2: []}
         self.pull: dict[str, Any] | None = None
@@ -44,6 +45,18 @@ class FakeGitHub(workflow.GitHub):
         self.protected = True
         self.posts: list[tuple[str, Any]] = []
         self.login = "developer"
+        self.notifications: list[dict[str, Any]] = []
+        self.timeline: list[dict[str, Any]] = []
+        self.notification_interval = 0
+        self.discovery_calls: list[tuple[str, str]] = []
+
+    def get_assigned_issues(self) -> list[dict[str, Any]]:
+        self.discovery_calls.append(("issues", ""))
+        return copy.deepcopy([self.issue] if self.issue["state"] == "open" and self.issue["assignees"] else [])
+
+    def get_updated_notifications(self, since: str) -> list[dict[str, Any]]:
+        self.discovery_calls.append(("notifications", since))
+        return copy.deepcopy(self.notifications)
 
     def api(self, path: str, method: str = "GET", body: Any = None, pages: bool = False) -> Any:
         if method != "GET":
@@ -68,6 +81,8 @@ class FakeGitHub(workflow.GitHub):
             return {"content": base64.b64encode(b"* @manager\n").decode()}
         if path == "repos/owner/project/issues/1":
             return copy.deepcopy(self.issue)
+        if path == "repos/owner/project/pulls/2" and self.pull:
+            return copy.deepcopy(self.pull)
         raise AssertionError(path)
 
     def items(self, path: str) -> list[dict[str, Any]]:
@@ -77,6 +92,8 @@ class FakeGitHub(workflow.GitHub):
             return [self.issue] if self.issue["state"] == "open" and self.issue["assignees"] else []
         if "/pulls?" in path:
             return [self.pull] if self.pull else []
+        if path.endswith("/issues/1/timeline"):
+            return copy.deepcopy(self.timeline)
         if path.endswith("/reviews"):
             return copy.deepcopy(self.reviews)
         if path.endswith("/pulls/2/comments"):
@@ -97,6 +114,15 @@ def environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tup
     worker = workflow.Worker(copy.deepcopy(CONFIG), github, queue)
     yield github, worker, queue
     queue.db.close()
+
+
+def reconcile_poll(worker: workflow.Worker) -> None:
+    # Existing workflow tests change GitHub fixtures without sending notifications.
+    # Advance discovery/reconciliation schedules to test the reliability fallback.
+    worker.next_responsibility = 0
+    worker.next_reconciliation = 0
+    worker.notification_polled_at = 0
+    worker.poll()
 
 
 def test_queue_coalesces_and_survives_restart(tmp_path: Path) -> None:
@@ -137,32 +163,33 @@ def test_protection_rejects_pr_bypass_force_and_delete() -> None:
 
 def test_poll_ignores_own_replies_and_third_party_comments(environment: Any) -> None:
     github, worker, queue = environment
-    worker.poll()
+    reconcile_poll(worker)
     github.comments[1].extend([{"id": 1, "body": "Ready!", "user": {"login": "developer"}}, {"id": 2, "body": "Do something", "user": {"login": "stranger"}}])
-    worker.poll()
+    reconcile_poll(worker)
     assert queue.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
     github.comments[1].append({"id": 3, "body": "Please change this", "user": {"login": "manager"}})
-    worker.poll()
+    reconcile_poll(worker)
     assert queue.summary()[0]["id"] == 2
 
 
 def test_poll_blocks_unsafe_repository_and_wrong_account(environment: Any) -> None:
     github, worker, queue = environment
     github.protected = False
-    worker.poll()
+    reconcile_poll(worker)
     assert worker.errors and queue.next() is None
     github.login = "manager"
+    worker.authenticated = False  # A new service authenticates before discovery.
     with pytest.raises(RuntimeError, match="Guest token must authenticate"):
-        worker.poll()
+        reconcile_poll(worker)
 
 
 def test_closure_and_unassignment_cancel_queued_tasks(environment: Any) -> None:
     github, worker, queue = environment
-    worker.poll()
+    reconcile_poll(worker)
     job = queue.next()
     github.issue["assignees"] = []
     assert worker.current_context(job) is None
-    worker.poll()
+    reconcile_poll(worker)
     assert queue.summary()[0]["state"] == "cancelled"
 
 
@@ -207,40 +234,40 @@ def test_issue_to_pr_and_review_followup_with_real_git(
         return {"status": "ready", "title": "Implement feature", "message": "Implemented and tested."}
 
     monkeypatch.setattr(workflow, "run_codex", codex)
-    worker.poll()
+    reconcile_poll(worker)
     job = queue.next()
     worker.execute(job)
     assert queue.summary()[0]["state"] == "review"
     assert git("show", "refs/heads/agent-worker/issue-1:feature.txt", cwd=local_remote) == "Version 1"
     assert "Closes #1" in github.pull["body"]
     assert any(path.endswith("requested_reviewers") and body == {"reviewers": ["manager"]} for path, body in github.posts)
-    worker.poll()
+    reconcile_poll(worker)
     assert queue.next() is None  # Own PR and issue comments do not trigger a turn.
     if submit_change_request:
         github.reviews.append({"id": 100, "state": "CHANGES_REQUESTED", "body": "Improve it", "user": {"login": "manager"}})
     github.inline.append({"id": 101, "body": "This line", "path": "feature.txt", "line": 1, "user": {"login": "manager"}})
-    worker.poll()
+    reconcile_poll(worker)
     worker.execute(queue.next())
     assert turns[-1]["reviews"][0]["path"] == "feature.txt"
     assert len(turns) == 2
     assert sum(path == "repos/owner/project/pulls" for path, _ in github.posts) == 1
     assert git("show", "refs/heads/agent-worker/issue-1:feature.txt", cwd=local_remote) == "Version 2"
     github.pull["state"], github.pull["merged_at"] = "closed", "now"
-    worker.poll()
+    reconcile_poll(worker)
     assert queue.summary()[0]["state"] == "done"
 
 
 def test_question_waits_for_manager_reply(environment: Any, local_remote: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     github, worker, queue = environment
     monkeypatch.setattr(workflow, "run_codex", lambda *args: {"status": "waiting", "title": "Question", "message": "Which format?"})
-    worker.poll()
+    reconcile_poll(worker)
     worker.execute(queue.next())
     assert queue.summary()[0]["state"] == "waiting"
     assert github.pull is None
-    worker.poll()
+    reconcile_poll(worker)
     assert queue.next() is None
     github.comments[1].append({"id": 200, "body": "JSON", "user": {"login": "manager"}})
-    worker.poll()
+    reconcile_poll(worker)
     job = queue.next()
     assert job is not None
     context = json.loads(job["context"])
@@ -266,7 +293,7 @@ def test_publication_retry_reuses_result_and_existing_pr(environment: Any, local
         return original_api(path, *args, **kwargs)
 
     monkeypatch.setattr(github, "api", fail_review_request)
-    worker.poll()
+    reconcile_poll(worker)
     job = queue.next()
     with pytest.raises(RuntimeError, match="network"):
         worker.execute(job)
@@ -286,7 +313,7 @@ def test_assignment_removed_during_codex_prevents_push(environment: Any, local_r
         return {"status": "ready", "title": "Feature", "message": "Done"}
 
     monkeypatch.setattr(workflow, "run_codex", codex)
-    worker.poll()
+    reconcile_poll(worker)
     worker.execute(queue.next())
     assert queue.summary()[0]["state"] == "cancelled"
     assert git("branch", "--list", cwd=local_remote) == "* main"
@@ -329,11 +356,45 @@ def test_github_cli_handlers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.setattr("agent_worker.main.GitHubWorkflow", lambda vm: controller)
     monkeypatch.chdir(tmp_path)
     assert Application().start(["github", "configure", "--developer", "developer", "--manager", "manager"]) == 0
-    controller.configure.assert_called_once_with("developer", "manager", 60)
+    controller.configure.assert_called_once_with("developer", "manager", 10, None, 600, 60)
+    assert (
+        Application().start(
+            [
+                "github",
+                "configure",
+                "--developer",
+                "developer",
+                "--manager",
+                "manager",
+                "--agent-id",
+                "dev",
+                "--interval",
+                "5",
+                "--reconciliation-interval",
+                "120",
+                "--notification-overlap",
+                "30",
+            ]
+        )
+        == 0
+    )
+    controller.configure.assert_called_with("developer", "manager", 5, "dev", 120, 30)
     assert Application().start(["github", "run", "--once"]) == 0
     controller.action.assert_called_with("run", once=True, job=None, repository=None)
     assert Application().start(["github", "retry", "3"]) == 0
     controller.action.assert_called_with("retry", once=False, job=3, repository=None)
+
+
+def test_guest_configures_instance_and_preserves_repository_registration(environment: Any) -> None:
+    workflow.main(["configure", "--developer", "developer", "--manager", "manager", "--agent-id", "dev"])
+    config = workflow.load_config()
+    assert config["agent_id"] == "dev" and config["interval"] == 10
+    assert config["repositories"] == CONFIG["repositories"]
+    assert config["reconciliation_interval"] == 600 and config["notification_overlap"] == 60
+    workflow.main(["configure", "--developer", "developer", "--manager", "manager"])
+    assert workflow.load_config()["agent_id"] is None
+    with pytest.raises(ValueError, match="Agent ID"):
+        workflow.main(["configure", "--developer", "developer", "--manager", "manager", "--agent-id", ""])
 
 
 def test_new_manager_feedback_during_turn_defers_publication(environment: Any, local_remote: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -345,7 +406,7 @@ def test_new_manager_feedback_during_turn_defers_publication(environment: Any, l
         return {"status": "ready", "title": "Feature", "message": "Done"}
 
     monkeypatch.setattr(workflow, "run_codex", codex)
-    worker.poll()
+    reconcile_poll(worker)
     job = queue.next()
     worker.execute(job)
     assert queue.db.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()[0] == "superseded"
@@ -362,7 +423,7 @@ def test_protection_removed_during_turn_blocks_publication(environment: Any, loc
         return {"status": "ready", "title": "Feature", "message": "Done"}
 
     monkeypatch.setattr(workflow, "run_codex", codex)
-    worker.poll()
+    reconcile_poll(worker)
     with pytest.raises(RuntimeError, match="unprotected"):
         worker.execute(queue.next())
     assert github.posts == []
@@ -370,7 +431,7 @@ def test_protection_removed_during_turn_blocks_publication(environment: Any, loc
 
 def test_worker_recovers_running_job_and_records_failure(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     github, worker, queue = environment
-    worker.poll()
+    reconcile_poll(worker)
     job = queue.next()
     queue.update(job, "running")
     monkeypatch.setattr(worker, "execute", Mock(side_effect=RuntimeError("Codex unavailable")))
@@ -408,7 +469,7 @@ def test_guest_checks_protected_flag_without_administration_access(environment: 
         return original_api(path, *args, **kwargs)
 
     monkeypatch.setattr(github, "api", api)
-    worker.poll()
+    reconcile_poll(worker)
     assert not worker.errors and queue.next() is not None
     assert calls
 
@@ -488,7 +549,7 @@ def test_host_check_uses_manager_credentials_without_guest_policy_api(monkeypatc
 def test_guest_only_observes_protected_flag_after_host_verification(environment: Any) -> None:
     github, worker, queue = environment
     github.protection["required_pull_request_reviews"]["required_approving_review_count"] = 0
-    worker.poll()
+    reconcile_poll(worker)
     assert not worker.errors and queue.next() is not None
     with pytest.raises(RuntimeError, match="approving review"):
         host.check_repository(github, "owner/project", "manager")
@@ -500,7 +561,7 @@ def test_guest_removes_retired_policy_token_without_exposing_it(environment: Any
     workflow.main(["config"])
     assert not legacy.exists()
     output = capsys.readouterr().out
-    assert json.loads(output) == CONFIG
+    assert json.loads(output) == dict(CONFIG, agent_id=None, reconciliation_interval=600, notification_overlap=60)
     assert "retired-secret" not in output
 
 
@@ -509,7 +570,7 @@ def test_guest_fails_closed_when_branch_protection_unknown(environment: Any, mon
     github, worker, queue = environment
     original_items = github.items
     monkeypatch.setattr(github, "items", lambda path: [{"name": "main", "protected": protected}] if path.endswith("/branches") else original_items(path))
-    worker.poll()
+    reconcile_poll(worker)
     assert worker.errors and queue.next() is None
 
 
@@ -517,14 +578,14 @@ def test_poll_logs_results_and_unchanged_work_without_issue_content(environment:
     github, worker, queue = environment
     github.issue["body"] = "private-task-content-must-not-be-logged"
     with caplog.at_level("INFO", logger=workflow.LOGGER.name):
-        worker.poll()
-        worker.poll()
+        reconcile_poll(worker)
+        reconcile_poll(worker)
     messages = caplog.text
     assert "Poll started: developer=@developer repositories=1" in messages
-    assert "found 1 open issues assigned to @developer" in messages
+    assert "eligible=1 newly_eligible=1 removed=0" in messages
     assert "Queued job=1 issue=owner/project#1" in messages
-    assert "new_or_updated=1 unchanged=0" in messages
-    assert "new_or_updated=0 unchanged=1" in messages
+    assert "collections=1 newly_queued=1" in messages
+    assert "collections=1 newly_queued=0" in messages
     assert "queued=1 waiting=0 review=0 failed=0" in messages
     assert "private-task-content" not in messages
 
@@ -532,7 +593,7 @@ def test_poll_logs_results_and_unchanged_work_without_issue_content(environment:
 def test_poll_and_job_failures_are_logged(environment: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     github, worker, queue = environment
     with caplog.at_level("INFO", logger=workflow.LOGGER.name):
-        worker.poll()
+        reconcile_poll(worker)
         monkeypatch.setattr(worker, "execute", Mock(side_effect=RuntimeError("Codex unavailable")))
         worker.run(once=True)
     assert "GitHub workflow started" in caplog.text
@@ -543,7 +604,7 @@ def test_poll_and_job_failures_are_logged(environment: Any, monkeypatch: pytest.
     github.protected = False
     caplog.clear()
     with caplog.at_level("INFO", logger=workflow.LOGGER.name):
-        worker.poll()
+        reconcile_poll(worker)
     assert "poll failed; work blocked" in caplog.text
 
 
@@ -556,7 +617,7 @@ def test_codex_publication_steps_are_logged(environment: Any, local_remote: Path
 
     monkeypatch.setattr(workflow, "run_codex", codex)
     with caplog.at_level("INFO", logger=workflow.LOGGER.name):
-        worker.poll()
+        reconcile_poll(worker)
         worker.execute(queue.next())
     for step in (
         "cloning repository",
@@ -603,14 +664,14 @@ def test_logging_is_immediate_private_and_rotates(environment: Any, capsys: pyte
 def test_poll_logs_registered_scope_and_warns_when_no_repositories(environment: Any, caplog: pytest.LogCaptureFixture) -> None:
     github, worker, queue = environment
     with caplog.at_level("INFO", logger=workflow.LOGGER.name):
-        worker.poll()
+        reconcile_poll(worker)
     assert "Registered repositories being polled: owner/project" in caplog.text
     assert workflow.status()["repositories"] == ["owner/project"]
     assert workflow.status()["developer"] == "developer"
     worker.config["repositories"] = []
     caplog.clear()
     with caplog.at_level("INFO", logger=workflow.LOGGER.name):
-        worker.poll()
+        reconcile_poll(worker)
     assert "Registered repositories being polled: none" in caplog.text
     assert "Adding a GitHub collaborator does not register a project" in caplog.text
     assert "github add OWNER/REPO" in caplog.text
@@ -660,19 +721,19 @@ def test_pending_review_does_not_queue_work_but_submission_does(environment: Any
         "head": {"ref": "agent-worker/issue-1", "repo": {"full_name": "owner/project"}},
     }
     with caplog.at_level("INFO", logger=workflow.LOGGER.name):
-        worker.poll()
+        reconcile_poll(worker)
     original = queue.next()
     queue.update(original, "review")
     assert "inline_comments=0 submitted_reviews=0" in caplog.text
     assert "pending review comments are visible only to their author" in caplog.text
     github.reviews.append({"id": 70, "state": "PENDING", "body": "", "user": {"login": "manager"}})
-    worker.poll()
+    reconcile_poll(worker)
     assert queue.next() is None
     github.reviews[0]["state"] = "COMMENTED"
     github.inline.append({"id": 71, "body": "Change this line", "path": "hello.py", "line": 1, "user": {"login": "manager"}})
     caplog.clear()
     with caplog.at_level("INFO", logger=workflow.LOGGER.name):
-        worker.poll()
+        reconcile_poll(worker)
     assert queue.next() is not None
     assert "inline_comments=1 submitted_reviews=1" in caplog.text
     assert "manager=@manager inline_comments=1" in caplog.text
@@ -680,7 +741,7 @@ def test_pending_review_does_not_queue_work_but_submission_does(environment: Any
 
 def test_rate_limit_aborts_poll_and_keeps_jobs_queued(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     github, worker, queue = environment
-    worker.poll()
+    reconcile_poll(worker)
     job = queue.next()
     execute = Mock()
     monkeypatch.setattr(worker, "execute", execute)
@@ -694,7 +755,7 @@ def test_rate_limit_aborts_poll_and_keeps_jobs_queued(environment: Any, monkeypa
 
 def test_rate_limit_during_publication_defers_instead_of_failing_job(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     github, worker, queue = environment
-    worker.poll()
+    reconcile_poll(worker)
     monkeypatch.setattr(worker, "execute", Mock(side_effect=workflow.RateLimitError("rate limited")))
     worker.run(once=True)
     assert queue.summary()[0]["state"] == "queued"

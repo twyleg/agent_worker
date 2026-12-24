@@ -250,8 +250,8 @@ agent_worker github start
 
 Adding the machine account as a collaborator in GitHub's web UI grants access but
 **does not register the repository with the worker**. Run `github add OWNER/REPO`
-for each project, including projects invited through the UI. The worker polls only
-that explicit list; it does not automatically scan every accessible repository.
+for each project, including projects invited through the UI. Global discovery
+filters results to that explicit list of registered repositories.
 Each poll logs the registered repository names, and `github status` includes the
 running worker's repository list. Stop the worker before adding a project, then
 start it again to load the updated list.
@@ -276,6 +276,32 @@ When upgrading, stop the worker before configuring the new environment and token
 then start it again after `github add` or `github check` succeeds. The repository
 list, queue, checkouts and completed task results are preserved.
 
+### Assign work to an Agent Worker instance
+
+An instance with no configured `agent_id` is the default agent. It handles issues
+and standalone review requests with no label beginning with `assigned_agent:`.
+To route work to a specific instance, configure that instance with an ID:
+
+```bash
+agent_worker github configure --developer YOUR_MACHINE_ACCOUNT --manager YOUR_USERNAME --agent-id dev
+```
+
+Assign the issue to the machine account as usual and add the GitHub label
+`assigned_agent:dev`. Other instances will ignore that issue. For standalone PR
+reviews, add the label to the PR itself and request the machine account as a
+reviewer. PRs created by the worker for an issue inherit the issue's assignment.
+Multiple distinct `assigned_agent:` labels are ambiguous and rejected with a log
+warning. An empty `assigned_agent:` label also prevents the default agent from
+taking the resource. Moving or removing a label transfers responsibility; each
+worker verifies eligibility again before executing and publishing work.
+
+Independently running instances sharing one GitHub account must have distinct
+agent IDs and separate local state/checkouts (normally separate VMs). At most one
+instance may operate in default mode. Use the same `--agent-id` when rerunning
+`github configure` for an explicitly assigned instance. Omitting it configures
+default mode. The ID is saved as `agent_id` in the guest GitHub configuration and
+shown in `github status`, the dashboard and the workflow log.
+
 ### Work on issues and review PRs
 
 Create an issue and assign it to the machine account. The worker clones into a
@@ -298,8 +324,9 @@ The worker never merges PRs or directly pushes to the default branch.
 
 For a repository registered with `github add`, create a PR from your own branch
 and request the machine account as a reviewer in GitHub's **Reviewers** sidebar.
-No assigned issue is required for a review request. The worker polls open,
-non-draft PRs for direct requests to that account and adds a **review** task to
+No assigned issue is required for a review request. Notifications and periodic
+reconciliation discover open, non-draft PRs with direct requests to that account
+and matching agent labels. The worker adds a **review** task to
 the same persistent queue used by implementation tasks. It skips PRs authored by
 the machine account itself. The dashboard labels queued/active review work as PR
 reviews; completed review jobs have state `reviewed` in `github status`.
@@ -311,8 +338,8 @@ with a summary and inline findings; they do not push fixes, approve or merge the
 PR. Findings that cannot be anchored to an actual changed line are retained in
 the review summary. The review records the exact commit SHA it inspected.
 
-The worker rechecks that the PR is open, the account is still requested, and the
-request event and base/head commits are unchanged before publication. Closing the
+The worker rechecks that the PR is open, the agent labels and reviewer request
+still match, and the request event and base/head commits are unchanged before publication. Closing the
 PR or withdrawing the request cancels pending review work. Updated commits or a
 new request supersede the old queued result; changes after the final API check
 can still make a review outdated, but it remains pinned to its inspected commit.
@@ -336,7 +363,7 @@ its default branch and existing `main`/`master` branches before starting a task
 and again before publication. It blocks work if a branch is unprotected or its
 status is unavailable. This lightweight check cannot detect changes to individual
 approval settings while a branch still reports as protected. Run the host's
-`agent_worker github check` to revalidate those settings and CODEOWNERS. Closing an issue, removing the assignment, or
+`agent_worker github check` to revalidate those settings and CODEOWNERS. Closing an issue, removing its assignment, transferring it to another agent, or
 closing its PR stops subsequent publication. New manager feedback arriving during
 a run queues an updated turn before publication. GitHub changes and the final push
 are separate API operations, so these checks cannot eliminate every concurrent
@@ -356,7 +383,10 @@ top-right pane to focus it and press `p` (or `P`). An idle worker notices the lo
 request within approximately one second. This leaves the configured automatic
 interval unchanged, starts no extra worker and coalesces repeated presses into
 one pending poll. During an active task, the poll waits until that task finishes;
-it never interrupts Codex. GitHub rate-limit cooldowns also take precedence.
+it never interrupts Codex. The manual poll refreshes global responsibilities and
+queries notifications only when their polling interval permits it. Full
+reconciliation follows its own schedule. GitHub rate-limit cooldowns also take
+precedence.
 
 The dashboard confirms the request and shows **Manual poll queued** while it is
 pending. If the service is stopped or unavailable, it asks you to start it; if an
@@ -395,21 +425,55 @@ Guest state lives under `~/.local/state/agent-worker/github/`: `queue.sqlite3`,
 `status.json`, and `runs/JOB_ID/` containing the prompt, result and Codex log.
 Configuration is `~/.config/agent-worker/github.json`.
 
-The worker logs startup/shutdown, every poll and its duration, assigned issue counts
-per repository, new/updated versus unchanged work, queue totals, blocked repository
-checks, task transitions and failures. Task logs identify cloning/synchronization,
-Codex start/end (and the detailed output path), result reuse, pre-publication
-checks, questions awaiting a reply, commits, pushes, PR creation/update and reviewer
-requests. A long-running task emits an activity message once a minute. Polling is
-serial with task execution: the next poll happens after the active task finishes
-and the configured interval elapses.
+### Polling intervals and API usage
 
-There is no lifetime limit on the number of polls. GitHub normally allows 5,000
-authenticated REST requests per hour per user, shared across that user's tokens
-and other API clients, plus secondary burst/content limits. A poll makes multiple
-API requests, and pagination or more issues/PRs increases that count. The default
-60-second interval suits small installations; it is not a guarantee for arbitrary
-repository counts. GitHub Pro does not increase the normal PAT request budget.
+The default responsibility interval is 10 seconds. Global assigned-issue discovery
+checks the registered repository allowlist, issue assignees and agent labels on
+that schedule. Label changes are detected even when GitHub sends no notification.
+Notifications are polled independently, with the effective interval equal to the
+configured interval or GitHub's `X-Poll-Interval` minimum, whichever is greater.
+The worker never marks notifications as read or otherwise changes shared
+notification state.
+
+Only new responsibilities and relevant activity trigger targeted context
+collection. The existing manager-feedback fingerprint decides whether to queue a
+new job. Full reconciliation runs at startup and every 10 minutes by default to
+recover missed notifications, review requests, lifecycle and assignment changes.
+New runnable work takes priority over an unrelated reconciliation scan. The
+worker remains serial with Codex execution and resumes due discovery when a task
+finishes.
+
+The queue database retains notification thread versions, an overlapping UTC
+cursor, pending investigations, responsibilities and discovered issue-to-PR
+associations across restarts. A failed or partial discovery does not replace the
+last complete responsibility set. Conditional HTTP requests reuse cached pages
+for the same authenticated client and query. The worker uses ETags and, when an
+ETag is unavailable, Last-Modified. Changed notification `since` parameters
+require a new cache baseline. HTTP 304 responses do not consume primary quota.
+
+The intervals and overlap can be set when configuring the guest:
+
+```bash
+agent_worker github configure --developer YOUR_MACHINE_ACCOUNT --manager YOUR_USERNAME \
+    --agent-id dev --interval 10 --reconciliation-interval 600 --notification-overlap 60
+```
+
+All durations are in seconds. Existing configured intervals are retained on
+upgrade until reconfigured. The new defaults are 10, 600 and 60 respectively.
+
+The dashboard shows the instance ID and both discovery intervals. Workflow logs
+include discovery and context collection durations, eligible and changed resource
+counts, HTTP 304 counts, queued jobs, full reconciliation timing and the most
+recent successful reconciliation. Task logs identify cloning/synchronization,
+Codex start/end, result reuse, pre-publication checks, questions, commits, pushes
+and reviewer requests. Long-running tasks emit an activity message once a minute.
+
+GitHub normally allows 5,000 authenticated REST requests per hour per user,
+shared across that user's tokens, Agent Worker instances and other API clients,
+plus secondary burst/content limits. An ordinary idle poll requires one request
+per due endpoint when the results fit in a single page. Targeted investigations,
+pagination and full reconciliation require additional requests. GitHub Pro does
+not increase the normal PAT request budget.
 
 The worker logs the remaining request budget reported by GitHub and includes
 `rate_limit` and `rate_limited_until` in `github status`. When GitHub rate-limits a
