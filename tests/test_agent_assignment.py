@@ -14,5 +14,5 @@ from agent_worker.guest.github_review import matches_agent
         (["assigned_agent:dev", "assigned_agent:stable"], "dev", False),
     ],
 )
-def test_agent_assignments(labels, agent_id, expected):
+def test_agent_assignments(labels: list[str], agent_id: str | None, expected: bool) -> None:
     assert matches_agent([{"name": label} for label in labels], agent_id) is expected
