@@ -49,8 +49,9 @@ def complete(line: str, tmp_path: Path, overrides: dict[str, str] | None = None)
 @pytest.mark.parametrize(
     ("line", "expected"),
     [
-        ("agent_worker ", {"vm", "project", "codex", "guest", "completion"}),
-        ("agent_worker vm ", {"create", "start", "shutdown", "status", "destroy", "connect", "ssh"}),
+        ("agent_worker ", {"vm", "project", "codex", "guest", "completion", "version", "upgrade"}),
+        ("agent_worker vm ", {"create", "start", "shutdown", "status", "destroy", "connect", "ssh", "upgrade"}),
+        ("agent_worker vm upgrade --", {"--force", "--restart", "--help"}),
         ("agent_worker project ", {"attach", "detach", "status"}),
         ("agent_worker project status --", {"--help", "--verbose", "--color"}),
         ("agent_worker project status --color ", {"auto", "always", "never"}),

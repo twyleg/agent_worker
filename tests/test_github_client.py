@@ -249,7 +249,7 @@ def test_git_command_uses_ephemeral_helper_without_token_in_argv(token_path: Pat
     env = run.call_args.kwargs["env"]
     assert "guest-secret" not in str(args)
     assert env["GIT_CONFIG_VALUE_0"] == ""
-    assert "git_credential.py" in env["GIT_CONFIG_VALUE_1"]
+    assert "-m agent_worker.guest.git_credential" in env["GIT_CONFIG_VALUE_1"]
     assert "guest-secret" not in env["GIT_CONFIG_VALUE_1"]
     assert env["GIT_TERMINAL_PROMPT"] == "0"
 
@@ -290,21 +290,24 @@ def test_login_parser_supports_separate_host_and_guest_tokens(tmp_path: Path, mo
     controller.login.assert_called_once_with(True, True)
 
 
-def test_standalone_helper_help_needs_no_installed_python_packages() -> None:
-    result = subprocess.run([sys.executable, "-S", str(Path(workflow.__file__)), "--help"], text=True, capture_output=True)
+def test_guest_workflow_help_uses_package_imports() -> None:
+    result = subprocess.run([sys.executable, "-m", "agent_worker.guest.github_workflow", "--help"], text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
-    assert "bootstrap" in result.stdout and "login" in result.stdout
+    assert "login" in result.stdout and "bootstrap" not in result.stdout
 
 
-def test_guest_service_uses_the_virtualenv_interpreter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_guest_service_uses_active_release_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_worker.guest import deployment
+
     monkeypatch.setattr(workflow.Path, "home", lambda: tmp_path)
     monkeypatch.setattr(workflow, "CONFIG", tmp_path / ".config/agent-worker/github.json")
-    run = Mock(return_value="")
-    monkeypatch.setattr(workflow, "command", run)
+    run = Mock()
+    monkeypatch.setattr(deployment, "run", run)
     workflow.main(["install"])
     unit = (tmp_path / ".config/systemd/user/agent-worker-github.service").read_text()
-    assert f'ExecStart="{sys.executable}"' in unit
+    assert 'ExecStart="%h/.local/lib/agent-worker/launch" github run' in unit
     assert "KillMode=control-group" in unit
+    assert "readlink -f" in (deployment.library() / "launch").read_text()
     run.assert_called_once_with("systemctl", "--user", "daemon-reload")
 
 

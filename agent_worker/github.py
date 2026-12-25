@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import base64
-import io
 import json
-import shlex
-import tarfile
 from typing import Any
 from urllib.parse import quote
 
 from agent_worker.guest.github_client import GitHub, RateLimitError, prompt_token, save_token
 from agent_worker.guest.github_workflow import validate_identity, validate_repo, validate_poll_config
-from agent_worker.vm import GUEST_DIR, VM
+from agent_worker.vm import VM
+from agent_worker.guest_release import guest_command
 
 
 def protection_problems(protection: dict[str, Any], owners: str, manager: str) -> list[str]:
@@ -112,22 +110,11 @@ class GitHubWorkflow:
     def __init__(self, vm: VM) -> None:
         self.vm = vm
 
-    def upload(self) -> None:
-        payload = io.BytesIO()
-        with tarfile.open(fileobj=payload, mode="w") as archive:
-            for name in ("github_workflow.py", "github_client.py", "git_credential.py", "github_review.py"):
-                archive.add(GUEST_DIR / name, arcname=name)
-        self.vm.ssh(
-            'umask 077; mkdir -p "$HOME/.local/lib/agent-worker" && tar -xf - -C "$HOME/.local/lib/agent-worker" '
-            '&& python3 "$HOME/.local/lib/agent-worker/github_workflow.py" bootstrap',
-            input=payload.getvalue(),
-        )
-
     def guest(self, *args: str, tty: bool = False) -> None:
-        self.vm.ssh('"$HOME/.local/lib/agent-worker/github-venv/bin/python" "$HOME/.local/lib/agent-worker/github_workflow.py" ' + shlex.join(args), tty=tty)
+        self.vm.ssh(guest_command("github", *args), tty=tty)
 
     def config(self) -> dict[str, Any]:
-        result = self.vm.ssh('"$HOME/.local/lib/agent-worker/github-venv/bin/python" "$HOME/.local/lib/agent-worker/github_workflow.py" config', capture=True)
+        result = self.vm.ssh(guest_command("github", "config"), capture=True)
         config: dict[str, Any] = json.loads(result.stdout)
         validate_identity(config["manager"])
         validate_identity(config["developer"])
@@ -142,7 +129,6 @@ class GitHubWorkflow:
             raise RuntimeError(f"Host token must authenticate as project manager {config['manager']}, currently {user['login']}")
 
     def check(self) -> None:
-        self.upload()
         config = self.config()
         github = GitHub()
         self.authenticate_manager(github, config)
@@ -158,7 +144,6 @@ class GitHubWorkflow:
         validate_poll_config(
             dict(interval=interval, agent_id=agent_id, reconciliation_interval=reconciliation_interval, notification_overlap=notification_overlap)
         )
-        self.upload()
         options = [
             "--developer",
             developer,
@@ -183,11 +168,10 @@ class GitHubWorkflow:
             login = save_token(prompt_token(token_stdin))
             print(f"Host GitHub token saved for @{login}; github add/check verify the configured manager identity")
             return
-        self.upload()
         if token_stdin:
             token = prompt_token(stdin=True)
             self.vm.ssh(
-                '"$HOME/.local/lib/agent-worker/github-venv/bin/python" "$HOME/.local/lib/agent-worker/github_workflow.py" login --token-stdin',
+                guest_command("github", "login", "--token-stdin"),
                 input=token + "\n",
             )
         else:
@@ -199,7 +183,6 @@ class GitHubWorkflow:
             if not developer:
                 raise ValueError("--invite requires --developer MACHINE_ACCOUNT")
             validate_identity(developer)
-        self.upload()
         config = self.config()
         if invite and developer and developer.lower() != config["developer"].lower():
             raise ValueError("--developer must match the configured machine account")

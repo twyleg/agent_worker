@@ -336,6 +336,7 @@ class Provisioner:
                 settings.save_identity()
                 self.install(iso)
                 ip = self.wait()
+                self.vm.upgrade(ip=ip)
                 version = self.vm.ssh("codex --version", ip=ip, capture=True, check=False).stdout.strip()
                 assert isinstance(version, str)
                 print(

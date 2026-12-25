@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import datetime
-import io
 import json
 import os
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
+import venv
+import time
 from pathlib import Path
 from typing import Any
 
@@ -199,47 +199,39 @@ if '-t' not in sys.argv:
         (call,) = self.ssh_calls()
         self.assertEqual(call[-5:], ["agent@192.168.122.10", "-t", "-o", "ServerAliveInterval=15", "bash"])
 
-    def test_workspace_uploads_helpers_then_requests_tty(self) -> None:
+    def test_workspace_launches_installed_guest_with_tty(self) -> None:
         self.run_cli("vm", "connect")
-        upload, attach = self.ssh_calls()
-        self.assertIn("tar -xf", upload[-1])
+        (attach,) = self.ssh_calls()
         self.assertIn("-t", attach)
-        self.assertIn("workspace.py", attach[-1])
-        with tarfile.open(fileobj=io.BytesIO((self.directory / "payload").read_bytes())) as archive:
-            self.assertEqual(
-                set(archive.getnames()),
-                {
-                    "workspace.py",
-                    "dashboard.py",
-                    "codex_usage.py",
-                    "tmux.conf",
-                    "tmux.conf.local",
-                    "configure_codex.py",
-                    "github_workflow.py",
-                    "github_client.py",
-                    "git_credential.py",
-                    "github_review.py",
-                    "codex.config.toml",
-                },
-            )
-            for name in ("tmux.conf", "tmux.conf.local"):
-                member = archive.extractfile(name)
-                assert member is not None
-                self.assertEqual(member.read(), (ROOT / "agent_worker/resources" / name).read_bytes())
+        self.assertIn("agent_worker_guest", attach[-1])
+        self.assertTrue(attach[-1].endswith(" workspace"))
+        self.assertFalse((self.directory / "payload").exists())
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux is required for layout verification")
 class WorkspaceTests(unittest.TestCase):
+    manifest: dict[str, Any]
+    wheel: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        from tools._build_backend import build_guest
+        from agent_worker import __version__
+
+        build_guest(__version__)
+        bundle = ROOT / "agent_worker/bundled_guest"
+        cls.manifest = json.loads((bundle / "manifest.json").read_text())
+        cls.wheel = bundle / cls.manifest["filename"]
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
         self.bin = self.directory / "bin"
         self.bin.mkdir()
-        self.helpers = self.directory / "helpers with spaces"
-        shutil.copytree(LIB, self.helpers)
-        for name in ("tmux.conf", "tmux.conf.local", "codex.config.toml"):
-            shutil.copyfile(ROOT / "agent_worker/resources" / name, self.helpers / name)
+        self.library = self.directory / ".local/lib/agent-worker"
+        self.release = self.install_release("release one")
+        (self.library / "current").symlink_to(self.release)
         self.project = self.directory / "workspace/project with spaces"
         self.project.mkdir(parents=True)
         tmux = shutil.which("tmux")
@@ -268,8 +260,16 @@ else:
 """,
         )
         self.write_command("stty", '#!/bin/sh\necho "40 160"\n')
-        self.write_command("codex", "#!/bin/sh\nsleep 60\n")
+        self.write_command("systemctl", "#!/bin/sh\necho LoadState=not-found\necho ActiveState=inactive\n")
+        self.write_command("codex", '#!/bin/sh\nif [ "$1" = --version ]; then echo codex-cli 1.0; else sleep 60; fi\n')
         self.addCleanup(lambda: self.tmux_run("kill-server", check=False))
+
+    def install_release(self, name: str) -> Path:
+        release = self.library / "releases" / name
+        venv.EnvBuilder(with_pip=True).create(release)
+        subprocess.run([str(release / "bin/python"), "-m", "pip", "install", str(self.wheel)], check=True, capture_output=True)
+        (release / "identity.json").write_text(json.dumps(self.manifest))
+        return release
 
     def write_command(self, name: str, content: str) -> None:
         path = self.bin / name
@@ -289,7 +289,7 @@ else:
     def connect(self) -> subprocess.CompletedProcess[str]:
         try:
             return subprocess.run(
-                [sys.executable, str(self.helpers / "workspace.py")],
+                [str((self.library / "current").resolve() / "bin/agent_worker_guest"), "workspace"],
                 env=self.env,
                 text=True,
                 capture_output=True,
@@ -328,39 +328,52 @@ else:
         self.assertEqual(self.tmux_run("show-options", "-gv", "prefix2").stdout.strip(), "C-a")
         self.assertEqual(self.tmux_run("show-options", "-gv", "mouse").stdout.strip(), "on")
         self.assertEqual(self.tmux_run("show-options", "-gv", "status-bg").stdout.strip(), "colour66")
-        with (self.helpers / "tmux.conf.local").open("a") as config:
+        with (self.directory / ".tmux.conf.local").open("a") as config:
             config.write("\nset -g status-bg colour123\n")
         self.connect()
         self.assertEqual(self.tmux_run("show-options", "-gv", "status-bg").stdout.strip(), "colour123")
         self.assertEqual(self.panes(), panes)
 
-    def test_reconnect_refreshes_only_outdated_dashboard(self) -> None:
+    def test_explicit_refresh_preserves_other_panes(self) -> None:
         self.connect()
         layout = self.panes()
-        ids = [line.split("|")[0] for line in layout]
 
         def pids() -> list[str]:
             return self.tmux_run("list-panes", "-t", "agent-workspace", "-F", "#{pane_pid}").stdout.splitlines()
 
+        def status() -> dict[str, Any]:
+            active = (self.library / "current").resolve()
+            result = subprocess.run([str(active / "bin/agent_worker_guest"), "inspect"], env=self.env, text=True, capture_output=True, check=True)
+            return json.loads(result.stdout)
+
+        for _ in range(20):
+            if status()["dashboards"] and status()["dashboards"][0]["state"] == "running":
+                break
+            time.sleep(0.1)
+        self.assertEqual(status()["dashboards"][0]["release"], str(self.release))
         before = pids()
-        # Simulate a dashboard started before version tracking existed.
-        self.tmux_run("set-option", "-p", "-u", "-t", ids[1], "@agent-worker-dashboard-version")
+        new = self.install_release("release two")
+        (self.library / "current").unlink()
+        (self.library / "current").symlink_to(new)
         self.connect()
+        self.assertEqual(pids(), before)
+        self.assertEqual(status()["installed"]["release"], str(new))
+        self.assertEqual(status()["dashboards"][0]["release"], str(self.release))
+        result = subprocess.run(
+            [str(new / "bin/python"), "-I", "-c", "from agent_worker_guest.deployment import refresh; print(refresh())"],
+            env=self.env,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=20,
+        )
+        self.assertEqual(result.stdout.strip(), "RefreshResult(messages=[], errors=[])", result.stderr)
         after = pids()
         self.assertEqual(after[0], before[0])
         self.assertNotEqual(after[1], before[1])
         self.assertEqual(after[2], before[2])
         self.assertEqual(self.panes(), layout)
-        self.connect()
-        self.assertEqual(pids(), after)
-        with (self.helpers / "dashboard.py").open("a") as stream:
-            stream.write("\n# Installed dashboard update\n")
-        self.connect()
-        updated = pids()
-        self.assertNotEqual(updated[1], after[1])
-        self.assertEqual(updated[0], after[0])
-        self.assertEqual(updated[2], after[2])
-        self.assertEqual(self.panes(), layout)
+        self.assertEqual(status()["dashboards"][0]["release"], str(new))
 
     def test_attaches_existing_user_session(self) -> None:
         self.tmux_run("new-session", "-d", "-s", "existing", "-x", "160", "-y", "40")

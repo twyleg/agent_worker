@@ -126,10 +126,10 @@ def print_usage(result: dict[str, Any]) -> None:
                 print(f"  {label}: not reported for this account")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     try:
         result = read_usage()
-        if "--json" in sys.argv[1:]:
+        if "--json" in (sys.argv[1:] if argv is None else argv):
             print(json.dumps(result, indent=2))
         else:
             print_usage(result)

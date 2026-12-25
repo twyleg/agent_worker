@@ -52,6 +52,12 @@ class Application(SubcommandApplication):
         self._setup_github_commands()
         self._setup_completion_command()
         self._setup_upgrade_command()
+        self.add_subcommand(
+            command="version",
+            help="Inspect host, bundled guest, installed guest and running versions",
+            description="Read-only version and runtime inspection, including the independent Codex CLI version.",
+            handler=cast(Command.Handler, lambda args: self.vm.version()),
+        )
         argcomplete.autocomplete(parser)
 
     # The framework annotates handlers as returning int; run() also accepts void callbacks.
@@ -94,9 +100,18 @@ class Application(SubcommandApplication):
         self.add_subcommand(
             command="vm connect",
             help="Attach to the persistent Codex/tmux workspace",
-            description="Upload workspace helpers and attach to the persistent tmux session.",
+            description="Attach to the persistent tmux session using the installed guest.",
             handler=cast(Command.Handler, lambda args: self.vm.connect()),
         )
+
+        upgrade = self.add_subcommand(
+            command="vm upgrade",
+            help="Install the bundled guest release",
+            description="Verify and activate the bundled guest for new launches. Optionally refresh running components safely.",
+            handler=cast(Command.Handler, lambda args: self.vm.upgrade(args.force, args.restart)),
+        )
+        upgrade.parser.add_argument("--force", action="store_true", help="Install a fresh release even if the artifact matches")
+        upgrade.parser.add_argument("--restart", action="store_true", help="Refresh managed dashboards and safely restart the GitHub service")
 
         def handle_ssh(args: argparse.Namespace) -> int:
             command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -164,7 +179,7 @@ class Application(SubcommandApplication):
         configure = self.add_subcommand(
             command="github configure",
             help="Install the opt-in GitHub worker in the guest",
-            description="Set the team identities, install the guest Python environment and user service; polling stays disabled.",
+            description="Set the team identities, install the user service; polling stays disabled.",
             handler=cast(
                 Command.Handler,
                 lambda args: GitHubWorkflow(self.vm).configure(

@@ -4,16 +4,11 @@ from __future__ import annotations
 
 import sys
 
-if __package__:
-    from .github_client import read_token
-else:
-    from github_client import read_token as standalone_read_token
-
-    read_token = standalone_read_token
+from .github_client import read_token
 
 
-def main() -> None:
-    if sys.argv[1:] != ["get"]:
+def main(argv: list[str] | None = None) -> None:
+    if (sys.argv[1:] if argv is None else argv) != ["get"]:
         return  # Never persist credentials supplied by Git (store/erase).
     fields = dict(line.rstrip("\n").split("=", 1) for line in sys.stdin if "=" in line)
     if fields.get("protocol") != "https" or fields.get("host") != "github.com":

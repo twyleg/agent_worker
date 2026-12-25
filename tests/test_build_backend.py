@@ -77,3 +77,86 @@ def test_distributions_ship_completion_files(tmp_path: Path) -> None:
     with tarfile.open(archive_path) as archive:
         for relative_path in ("bash/agent_worker", "zsh/_agent_worker", "fish/agent_worker.fish"):
             assert any(name.endswith(f"/completions/{relative_path}") for name in archive.getnames())
+
+
+def test_guest_bundle_from_git_and_sdist(tmp_path: Path) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import sys
+    import venv
+    import zipfile
+    from email.parser import BytesParser
+    from io import BytesIO
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    root = Path(__file__).resolve().parents[1]
+    direct = tmp_path / "direct"
+    source = tmp_path / "source"
+    subprocess.run([sys.executable, "-m", "build", "--no-isolation", "--wheel", "--outdir", str(direct)], cwd=root, check=True, capture_output=True)
+    subprocess.run([sys.executable, "-m", "build", "--no-isolation", "--outdir", str(source)], cwd=root, check=True, capture_output=True)
+    wheel_paths = [next(directory.glob("*.whl")) for directory in (direct, source)]
+    manifests = []
+    for index, wheel_path in enumerate(wheel_paths):
+        with zipfile.ZipFile(wheel_path) as host:
+            host_metadata = BytesParser().parsebytes(host.read(next(name for name in host.namelist() if name.endswith(".dist-info/METADATA"))))
+            manifest = json.loads(host.read("agent_worker/bundled_guest/manifest.json"))
+            wheel = host.read("agent_worker/bundled_guest/" + manifest["filename"])
+            assert hashlib.sha256(wheel).hexdigest() == manifest["sha256"]
+            assert manifest["version"] == host_metadata["Version"]
+            assert len([name for name in host.namelist() if name.endswith(".whl")]) == 1
+        with zipfile.ZipFile(BytesIO(wheel)) as guest:
+            metadata = BytesParser().parsebytes(guest.read(next(name for name in guest.namelist() if name.endswith(".dist-info/METADATA"))))
+            assert metadata["Name"] == "agent_worker_guest"
+            assert metadata["Version"] == manifest["version"]
+            dependencies = {canonicalize_name(Requirement(requirement).name) for requirement in metadata.get_all("Requires-Dist") or []}
+            assert {"pygithub", "simple-python-app"} <= dependencies
+            assert "agent_worker_guest/project.py" not in guest.namelist()
+            assert "agent_worker_guest/tmux.conf.local" in guest.namelist()
+        manifests.append(manifest)
+        guest_path = tmp_path / manifest["filename"]
+        guest_path.write_bytes(wheel)
+        environment = tmp_path / f"clean-{index}"
+        venv.EnvBuilder(with_pip=True).create(environment)
+        python = environment / "bin/python"
+        subprocess.run([str(python), "-m", "pip", "install", str(guest_path)], check=True, capture_output=True)
+        subprocess.run([str(python), "-m", "pip", "check"], check=True, capture_output=True)
+        guest_version = subprocess.check_output([str(environment / "bin/agent_worker_guest"), "--version"], text=True)
+        assert subprocess.check_output([str(environment / "bin/agent_worker_guest"), "--protocol"], text=True).strip() == "1"
+        help_output = subprocess.check_output([str(environment / "bin/agent_worker_guest"), "github", "--help"], text=True)
+        assert "configure" in help_output and "run" in help_output
+        subprocess.run([str(python), "-m", "pip", "install", str(wheel_path)], check=True, capture_output=True)
+        subprocess.run([str(python), "-m", "pip", "check"], check=True, capture_output=True)
+        host_version = subprocess.check_output([str(python), "-I", "-c", "import agent_worker; print(agent_worker.__version__)"], text=True)
+        assert host_version.strip() == guest_version.strip() == manifest["version"]
+    assert manifests[0] == manifests[1]
+
+
+def test_guest_build_refresh_reproducibility_and_dirty_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import shutil
+
+    from tools import _build_backend
+
+    source = tmp_path / "source"
+    for relative in ("agent_worker/guest", "agent_worker/resources", "tools"):
+        shutil.copytree(_build_backend.ROOT / relative, source / relative, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copyfile(_build_backend.ROOT / "LICENSE", source / "LICENSE")
+    bundle = tmp_path / "bundle"
+    monkeypatch.setattr(_build_backend, "ROOT", source)
+    monkeypatch.setattr(_build_backend, "BUNDLE_DIR", bundle)
+    version = "1.0+1.g123.dirty"
+    _build_backend.build_guest(version)
+    first = json.loads((bundle / "manifest.json").read_text())
+    _build_backend.build_guest(version)
+    assert json.loads((bundle / "manifest.json").read_text()) == first
+    with (source / "agent_worker/guest/dashboard.py").open("a") as stream:
+        stream.write("\n# local edit\n")
+    _build_backend.build_guest(version)
+    second = json.loads((bundle / "manifest.json").read_text())
+    assert first["version"] == second["version"] and first["sha256"] != second["sha256"]
+    _build_backend.build_guest("1.1")
+    assert len(list(bundle.glob("*.whl"))) == 1
+    assert not (bundle / first["filename"]).exists()
