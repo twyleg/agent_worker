@@ -300,7 +300,15 @@ class GitHub:
                 return [snapshot(event) for event in issue.get_timeline()]
             if tail[2:] == ["comments"]:
                 if method == "GET" and pages:
-                    return [snapshot(comment) for comment in issue.get_comments()]
+                    comments = [snapshot(comment) for comment in issue.get_comments()]
+                    # The issue was already fetched above. Detect a truncated
+                    # collection even if the server omitted its next-page link.
+                    expected = snapshot(issue).get("comments")
+                    if (expected is not None and (type(expected) is not int or expected < 0 or len(comments) < expected)) or len(
+                        {comment["id"] for comment in comments}
+                    ) != len(comments):
+                        raise RuntimeError("Incomplete GitHub issue comment collection; retry context investigation")
+                    return comments
                 if method == "POST":
                     return snapshot(issue.create_comment(body["body"]))
         if tail[:1] == ["pulls"]:

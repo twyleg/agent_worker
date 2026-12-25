@@ -183,7 +183,100 @@ def is_workflow_pull(config: dict[str, Any], repo: str, pull: dict[str, Any], is
 
 
 def by_manager(items: list[dict[str, Any]], manager: str) -> list[dict[str, Any]]:
-    return [item for item in items if item.get("user", {}).get("login", "").lower() == manager.lower()]
+    return [item for item in items if ((item.get("user") or {}).get("login") or "").lower() == manager.lower()]
+
+
+def issue_marker(job: sqlite3.Row, agent_id: str | None, state: str) -> str:
+    payload = json.dumps(
+        {"version": 2, "job_id": job["id"], "agent_id": agent_id, "state": state, "fingerprint": job["fingerprint"]},
+        separators=(",", ":"),
+    )
+    # Agent IDs are configurable strings. Escape HTML comment delimiters even
+    # inside JSON strings, while retaining the original value on JSON decoding.
+    payload = payload.replace("-", r"\u002d").replace("<", r"\u003c").replace(">", r"\u003e")
+    return f"<!-- agent-worker:{payload} -->"
+
+
+def parse_issue_marker(body: str) -> dict[str, Any] | None:
+    # The worker appends a standalone final paragraph. Ignore inline examples,
+    # blockquotes, indented code, and markers inside an unfinished fenced block.
+    match = re.search(r"(?:\A|\n[ \t]*\r?\n)<!-- agent-worker:([^\r\n]*?) -->\s*\Z", body)
+    if not match:
+        return None
+    fence = None
+    prefix = []
+    for line in body[: match.start()].splitlines():
+        opening = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if opening and opening[1][0] == fence[0] and len(opening[1]) >= len(fence) and not opening[2].strip():
+                fence = None
+        elif opening:
+            fence = opening[1]
+        else:
+            prefix.append(line)
+    # Literal HTML comment delimiters in inline code are ordinary response
+    # text, including when the developer describes the publication protocol.
+    preceding = re.sub(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", "", "\n".join(prefix), flags=re.DOTALL)
+    if fence or preceding.rfind("<!--") > preceding.rfind("-->"):
+        return None
+    legacy = re.fullmatch(r"([1-9][0-9]*):([0-9a-f]{64})", match[1])
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value = dict(pairs)
+        if len(pairs) != len(value):
+            raise ValueError("Duplicate publication marker field")
+        return value
+
+    try:
+        if legacy:
+            return {"version": 1, "job_id": int(legacy[1]), "fingerprint": legacy[2]}
+        payload = json.loads(match[1], object_pairs_hook=unique_object)
+        if (
+            not isinstance(payload, dict)
+            or payload.keys() != {"version", "job_id", "agent_id", "state", "fingerprint"}
+            or type(payload["version"]) is not int
+            or payload["version"] != 2
+            or type(payload["job_id"]) is not int
+            or payload["job_id"] < 1
+            or payload["state"] not in ("waiting", "review", "done")
+            or not isinstance(payload["fingerprint"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", payload["fingerprint"])
+            or "--" in match[1]
+        ):
+            return None
+        validate_agent_id(payload["agent_id"])
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return payload
+
+
+def latest_publication(comments: list[dict[str, Any]], developer: str, pull: dict[str, Any] | None) -> dict[str, Any] | None:
+    latest = None
+    order = None
+    for item in by_manager(comments, developer):
+        body = item.get("body") or ""
+        marker = parse_issue_marker(body)
+        if marker is None:
+            continue
+        created = item.get("created_at")
+        identifier = item.get("id")
+        if not isinstance(created, str) or type(identifier) is not int or identifier < 1:
+            raise ValueError("Published issue reply is missing its GitHub creation time or comment ID")
+        timestamp = datetime.fromisoformat(created)
+        if timestamp.tzinfo is None:
+            raise ValueError("Published issue reply creation time lacks a timezone")
+        candidate = (timestamp, identifier)
+        if order is not None and candidate <= order:
+            continue
+        order = candidate
+        if marker["version"] == 1:
+            # The old worker used this exact introduction for successful PR
+            # publication. Other legacy replies could be questions or results.
+            link = pull.get("html_url") if pull and pull["state"] == "open" else None
+            marker["state"] = "review" if link and body.startswith(f"Ready for review: {link}\n\n") else "recovered"
+        latest = {key: marker[key] for key in ("version", "state", "fingerprint")}
+        latest["comment_id"] = identifier
+    return latest
 
 
 def collect_context(
@@ -235,7 +328,7 @@ def collect_context(
     # itself must never trigger another turn. Preserve inline review locations.
     def event(item: dict[str, Any]) -> dict[str, Any]:
         result = {key: item.get(key) for key in ("id", "body", "updated_at", "submitted_at", "state", "path", "line", "diff_hunk", "in_reply_to_id")}
-        result["user"] = {"login": item.get("user", {}).get("login", "")}
+        result["user"] = {"login": (item.get("user") or {}).get("login") or ""}
         return result
 
     context = {
@@ -245,6 +338,7 @@ def collect_context(
         "comments": [event(item) for item in comments],
         "pull_request": {key: pull.get(key) for key in ("number", "state", "html_url", "merged_at")} if pull else None,
         "reviews": [event(item) for item in discussion],
+        "publication": latest_publication(comments, config["developer"], pull),
     }
     reopened = [event for event in github.items(f"repos/{repo}/issues/{number}/timeline") if event.get("event") == "reopened"]
     if reopened:
@@ -262,8 +356,9 @@ def fingerprint(context: dict[str, Any]) -> str:
         relevant = {key: context[key] for key in ("kind", "repository", "head_sha", "base_sha", "request_id")}
         relevant["number"] = context["issue"]["number"]
         return hashlib.sha256(json.dumps(relevant, sort_keys=True).encode()).hexdigest()
-    # PR creation is an outcome, not a new instruction. Exclude its metadata.
-    relevant = {key: value for key, value in context.items() if key != "pull_request"}
+    # PR creation and publishing replies are outcomes. Exclude their metadata
+    # and keep the digest compatible with the original issue context format.
+    relevant = {key: context[key] for key in ("repository", "manager", "issue", "comments", "reviews", "reopened") if key in context}
     if context.get("manager"):
         for field in ("comments", "reviews"):
             relevant[field] = [item for item in by_manager(context[field], context["manager"]) if item.get("state") in (None, "CHANGES_REQUESTED", "COMMENTED")]
@@ -364,22 +459,58 @@ class Queue:
                         return False  # Moving the base alone does not request another review.
             kind = context.get("kind", "issue")
             exists = self.db.execute(
-                "SELECT id, state, fingerprint FROM jobs WHERE repo=? AND issue=? AND kind=? ORDER BY id DESC LIMIT 1", (repo, issue, kind)
+                "SELECT id, state, fingerprint, context FROM jobs WHERE repo=? AND issue=? AND kind=? ORDER BY id DESC LIMIT 1", (repo, issue, kind)
             ).fetchone()
-            if exists and exists["fingerprint"] == digest:
-                if exists["state"] in ("cancelled", "superseded"):
-                    self.db.execute("UPDATE jobs SET state='queued', error='', context=? WHERE id=?", (json.dumps(context), exists["id"]))
-                    LOGGER.info("Requeued job=%s issue=%s#%s after reassignment/reopening", exists["id"], repo, issue)
-                    return True
+            previous = json.loads(exists["context"]) if exists else {}
+            publication = context.get("publication") if kind == "issue" else None
+            same_context = exists and exists["fingerprint"] == digest
+            if publication and publication["fingerprint"] == digest:
+                state = publication["state"]
+                self.db.execute(
+                    "UPDATE jobs SET state='superseded' WHERE repo=? AND issue=? AND kind=? AND state IN ('queued', 'running')",
+                    (repo, issue, kind),
+                )
+                if same_context and exists["state"] == state and previous.get("publication") == publication:
+                    return False
+                if same_context:
+                    self.db.execute("UPDATE jobs SET state=?, error='', context=? WHERE id=?", (state, json.dumps(context), exists["id"]))
+                else:
+                    self.db.execute(
+                        "INSERT INTO jobs(repo, issue, fingerprint, context, state, kind) VALUES(?,?,?,?,?,?)",
+                        (repo, issue, digest, json.dumps(context), state, kind),
+                    )
+                LOGGER.info("Recovered published issue=%s#%s marker_version=%s state=%s", repo, issue, publication["version"], state)
                 return False
+            # A different final reply can have been published on another VM
+            # since this instance last saw the issue. Even if feedback returns
+            # to our old digest, the latest publication is the comparison point.
+            changed_publication = publication and publication != previous.get("publication")
+            if same_context and exists["state"] in ("queued", "running") and previous.get("publication") != publication:
+                # The pending job already processes the current fingerprint.
+                # Retain its local result and refresh the publication baseline.
+                self.db.execute("UPDATE jobs SET context=? WHERE id=?", (json.dumps(context), exists["id"]))
+                return False
+            if same_context and changed_publication and "publication" not in previous and exists["state"] == "failed":
+                # A failed job from before the upgrade is still eligible for
+                # its original saved-result retry.
+                self.db.execute("UPDATE jobs SET context=? WHERE id=?", (json.dumps(context), exists["id"]))
+                return False
+            if same_context and not changed_publication:
+                if exists["state"] in ("cancelled", "superseded"):
+                    if (previous.get("publication") or {}).get("fingerprint") != digest:
+                        self.db.execute("UPDATE jobs SET state='queued', error='', context=? WHERE id=?", (json.dumps(context), exists["id"]))
+                        LOGGER.info("Requeued job=%s issue=%s#%s after reassignment/reopening", exists["id"], repo, issue)
+                        return True
+                else:
+                    return False
             self.db.execute(
-                "UPDATE jobs SET state='superseded' WHERE repo=? AND issue=? AND kind=? AND state='queued'", (repo, issue, context.get("kind", "issue"))
+                "UPDATE jobs SET state='superseded' WHERE repo=? AND issue=? AND kind=? AND (state='queued' OR (kind='issue' AND state='running'))",
+                (repo, issue, kind),
             )
             inserted = self.db.execute(
                 "INSERT INTO jobs(repo, issue, fingerprint, context, state, kind) VALUES(?,?,?,?, 'queued', ?)",
                 (repo, issue, digest, json.dumps(context), context.get("kind", "issue")),
             )
-            kind = context.get("kind", "issue")
             LOGGER.info(
                 "Queued job=%s %s=%s#%s kind=%s: %s",
                 inserted.lastrowid,
@@ -441,7 +572,8 @@ def run_codex(workdir: Path, context: dict[str, Any], directory: Path, manager: 
         "If you need clarification, return status waiting and put the precise question in message. Otherwise return ready. "
         "Do not use GitHub to post, commit, push, merge, close issues, or change repository/account settings; "
         "the Python worker publishes your message and changes and requests review. Never edit CODEOWNERS or branch protection. "
-        "Return a concise PR title and a Markdown message suitable for the issue/PR conversation.\n\n" + json.dumps(context, indent=2)
+        "Return a concise PR title and a Markdown message suitable for the issue/PR conversation.\n\n"
+        + json.dumps({key: value for key, value in context.items() if key != "publication"}, indent=2)
     )
     (directory / "prompt.txt").write_text(prompt)
     with (directory / "codex.log").open("a") as log:
@@ -708,6 +840,9 @@ class Worker:
         )
 
     def investigate_issue(self, repo: str, number: int, reconcile: bool = False) -> bool:
+        if repo not in self.config["repositories"]:
+            self.queue.cancel(repo, number, "issue")
+            return False
         issue = self.github.api(f"repos/{repo}/issues/{number}")
         if not eligible_issue(self.config, issue):
             self.queue.cancel(repo, number, "issue")
@@ -988,14 +1123,53 @@ class Worker:
         self.queue.update(job, "cancelled")
         return False
 
-    def reply(self, job: sqlite3.Row, number: int, text: str, marker: str) -> bool:
+    def refresh_issue(self, job: sqlite3.Row) -> dict[str, Any] | None:
+        try:
+            context = self.current_context(job)
+        except RateLimitError:
+            raise
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+            # Missing history is not evidence that a turn is unpublished.
+            # Retain this job and retry the targeted investigation first.
+            self.queue.update(job, "queued")
+            with self.queue.db:
+                self.queue.investigate(job["repo"], job["issue"], "issue")
+            self.errors[job["repo"]] = str(error)
+            LOGGER.warning("Issue=%s#%s context refresh failed; retained pending investigation", job["repo"], job["issue"])
+            return None
+        if context is None:
+            self.queue.update(job, "cancelled")
+            return None
+        self.queue.enqueue(context)
+        current = self.queue.db.execute(
+            "SELECT id, state FROM jobs WHERE repo=? AND issue=? AND kind='issue' ORDER BY id DESC LIMIT 1", (job["repo"], job["issue"])
+        ).fetchone()
+        if current["id"] != job["id"]:
+            self.queue.update(job, "superseded")
+            return None
+        if current["state"] not in ("queued", "running"):
+            return None
+        return context
+
+    def reply(self, job: sqlite3.Row, number: int, text: str, state: str, context: dict[str, Any]) -> bool:
         repo = job["repo"]
+        marker = issue_marker(job, self.config.get("agent_id"), state)
         comments = self.github.items(f"repos/{repo}/issues/{number}/comments")
         if not self.confirm_issue_eligibility(job):
             return False
-        if any(marker in (item.get("body") or "") and item["user"]["login"].lower() == self.config["developer"].lower() for item in comments):
-            LOGGER.info("Reply already published: %s#%s; skipping duplicate", repo, number)
-            return True
+        if number == job["issue"]:
+            publication = latest_publication(comments, self.config["developer"], context["pull_request"])
+            if publication and publication["fingerprint"] == job["fingerprint"]:
+                self.queue.enqueue(dict(context, publication=publication))
+                return False
+        else:
+            # Retrying intermediate PR publication may encounter the legacy
+            # marker from this job. Only the issue reply completes the turn.
+            legacy = {"version": 1, "job_id": job["id"], "fingerprint": job["fingerprint"]}
+            current = parse_issue_marker(marker)
+            if any(parse_issue_marker(item.get("body") or "") in (legacy, current) for item in by_manager(comments, self.config["developer"])):
+                LOGGER.info("Reply already published: %s#%s; skipping duplicate", repo, number)
+                return True
         LOGGER.info("Posting workflow reply to %s#%s", repo, number)
         self.github.api(f"repos/{repo}/issues/{number}/comments", "POST", {"body": text + "\n\n" + marker})
         return True
@@ -1009,13 +1183,8 @@ class Worker:
             return
         user = authenticate(self.github, self.config)
         metadata = check_repository(self.github, repo)
-        context = self.current_context(job)
+        context = self.refresh_issue(job)
         if context is None:
-            self.queue.update(job, "cancelled")
-            return
-        if fingerprint(context) != job["fingerprint"]:
-            self.queue.update(job, "superseded")
-            self.queue.enqueue(context)
             return
         branch, base = branch_name(number), metadata["default_branch"]
         path = REPOSITORIES / repo / f"issue-{number}"
@@ -1053,18 +1222,12 @@ class Worker:
         LOGGER.info("Job=%s rechecking assignment, feedback and branch protection before publication", job["id"])
         authenticate(self.github, self.config)
         check_repository(self.github, repo)
-        latest = self.current_context(job)
+        latest = self.refresh_issue(job)
         if latest is None:
-            self.queue.update(job, "cancelled")
             return
-        if fingerprint(latest) != job["fingerprint"]:
-            self.queue.update(job, "superseded")
-            self.queue.enqueue(latest)
-            return
-        marker = f"<!-- agent-worker:{job['id']}:{job['fingerprint']} -->"
         if result["status"] == "waiting":
             LOGGER.info("Job=%s needs clarification; posting question and waiting for @%s", job["id"], self.config["manager"])
-            if self.reply(job, number, result["message"], marker):
+            if self.reply(job, number, result["message"], "waiting", latest):
                 self.queue.update(job, "waiting")
             return
         if command("git", "branch", "--show-current", cwd=path) != branch:
@@ -1103,19 +1266,19 @@ class Worker:
                 self.queue.remember_association(repo, latest["issue"], pull, job["fingerprint"])
             else:
                 LOGGER.info("Job=%s updating existing pull request=%s", job["id"], pull["html_url"])
-                if not self.reply(job, pull["number"], result["message"], marker):
+                if not self.reply(job, pull["number"], result["message"], "review", latest):
                     return
             if not self.confirm_issue_eligibility(job):
                 return
             LOGGER.info("Job=%s requesting review from @%s for %s", job["id"], self.config["manager"], pull["html_url"])
             self.github.api(f"repos/{repo}/pulls/{pull['number']}/requested_reviewers", "POST", {"reviewers": [self.config["manager"]]})
-            if self.reply(job, number, f"Ready for review: {pull['html_url']}\n\n{result['message']}", marker):
+            if self.reply(job, number, f"Ready for review: {pull['html_url']}\n\n{result['message']}", "review", dict(latest, pull_request=pull)):
                 self.queue.update(job, "review")
                 if created:
                     self.ensure_workflow_assignment(repo, pull)
         else:
             LOGGER.info("Job=%s has no code changes to publish; posting result to issue", job["id"])
-            if self.reply(job, number, result["message"], marker):
+            if self.reply(job, number, result["message"], "done", latest):
                 self.queue.update(job, "done")
 
     def execute_review(self, job: sqlite3.Row) -> None:
