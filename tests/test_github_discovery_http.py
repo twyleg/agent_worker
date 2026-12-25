@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator, cast
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import Mock
 
 import pytest
 from github import Auth, Github
@@ -207,18 +208,32 @@ def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
             "state": "open",
             "assignees": [{"login": "developer"}],
             "labels": [],
+            "updated_at": "2026-12-24T21:00:00Z",
+            "comments": 0,
             "repository": {"full_name": repositories[number % 11]},
         }
         for number in range(1, 19)
     ]
     by_number = {issue["number"]: issue for issue in assigned}
+    pull = {
+        "id": 1001,
+        "number": 101,
+        "state": "open",
+        "merged_at": None,
+        "user": {"login": "developer"},
+        "assignees": [{"login": "developer"}],
+        "labels": [],
+        "head": {"ref": "agent-worker/issue-1", "repo": {"full_name": repositories[1]}},
+    }
+    assigned.append(dict(pull, id=2001, pull_request={}, repository={"full_name": repositories[1]}, updated_at="2026-12-24T21:00:00Z", comments=0))
     base_url = ""
+    conditional = True
 
     def respond(path: str, query: dict[str, list[str]], headers: dict[str, str]) -> Response:
         if path == "/user":
             return 200, {}, {"login": "developer", "id": 42}
         if path == "/issues":
-            if headers.get("if-none-match") == '"baseline"':
+            if conditional and headers.get("if-none-match") == '"baseline"':
                 return 304, {"ETag": '"baseline"'}, None
             return 200, {"ETag": '"baseline"'}, assigned
         if path == "/notifications":
@@ -231,7 +246,14 @@ def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
             return 200, {}, {"id": repositories.index(repo), "url": repo_url, "full_name": repo, "default_branch": "main", "permissions": {"push": True}}
         if suffix == "/branches":
             return 200, {}, [{"name": "main", "protected": True}]
-        if suffix == "/pulls" or suffix.endswith("/comments") or suffix.endswith("/timeline"):
+        if suffix == "/pulls":
+            matches = repo == repositories[1] and query.get("head") in (None, ["owner:agent-worker/issue-1"])
+            return 200, {}, [dict(pull, url=f"{repo_url}/pulls/101")] if matches else []
+        if suffix == "/pulls/101":
+            return 200, {}, dict(pull, url=f"{repo_url}/pulls/101")
+        if suffix == "/issues/101":
+            return 200, {}, dict(assigned[-1], url=f"{repo_url}/issues/101")
+        if suffix.endswith(("/comments", "/timeline", "/reviews")):
             return 200, {}, []
         if re.fullmatch(r"/issues/\d+", suffix):
             issue = by_number[int(suffix.split("/")[-1])]
@@ -251,6 +273,8 @@ def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
                 assert github.rate_limits is not None
                 initial = (time.monotonic() - start, len(requests), 5000 - github.rate_limits["remaining"])
                 assert len(queue.responsibilities()) == 18
+                assert len(queue.observations()) == 19
+                assert queue.associated_issue(repositories[1], 101) == 1
                 assert len(queue.summary()) == 18
                 assert worker.last_reconciliation is None  # Prioritize the newly runnable work.
                 start = time.monotonic()
@@ -258,6 +282,17 @@ def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
                 assert github.rate_limits is not None
                 reconciliation = (time.monotonic() - start, len(requests) - initial[1], 5000 - github.rate_limits["remaining"] - initial[2])
                 assert worker.last_reconciliation is not None
+                worker.notification_polled_at = time.time()
+                for conditional in (False, True):
+                    start_count = len(requests)
+                    worker.next_responsibility = 0
+                    worker.notification_polled_at = time.time()
+                    worker.poll()
+                    assert len(requests) - start_count == 1
+                    assert requests[-1]["path"] == "/issues"
+                    assert requests[-1]["status"] == (304 if conditional else 200)
+                    assert len(queue.summary()) == 18
+                    print(f"Warm idle (HTTP {requests[-1]['status']}): {len(requests) - start_count} request, zero context collections")
                 initial_count = len(requests)
                 quota_before = github.rate_limits["remaining"]
                 worker.next_responsibility = 0
@@ -278,3 +313,132 @@ def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
                     print(record.message)
         finally:
             queue.db.close()
+
+
+def test_worker_mixed_pages_partial_failure_and_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = "owner/project"
+    issue = {
+        "id": 11,
+        "number": 1,
+        "state": "open",
+        "title": "Task",
+        "body": "Implement",
+        "html_url": "https://github.com/owner/project/issues/1",
+        "assignees": [{"login": "developer"}],
+        "labels": [],
+        "repository": {"full_name": repo},
+        "updated_at": "2026-12-24T21:00:00Z",
+        "comments": 0,
+    }
+    pull = {
+        "id": 22,
+        "number": 2,
+        "state": "open",
+        "merged_at": None,
+        "html_url": "https://github.com/owner/project/pull/2",
+        "user": {"login": "developer"},
+        "assignees": [{"login": "developer"}],
+        "labels": [],
+        "head": {"ref": "agent-worker/issue-1", "repo": {"full_name": repo}},
+    }
+    pull_row = dict(pull, id=99, pull_request={}, repository={"full_name": repo}, updated_at=issue["updated_at"], comments=0)
+    pages = {1: ('"issue"', [issue]), 2: ('"pr"', [pull_row])}
+    reviews: list[dict[str, Any]] = []
+    fail_page = False
+    base_url = ""
+
+    def respond(path: str, query: dict[str, list[str]], headers: dict[str, str]) -> Response:
+        if path == "/issues":
+            page = int(query["page"][0])
+            if page == 2 and fail_page:
+                return 500, {}, {"message": "page failed"}
+            etag, rows = pages[page]
+            if headers.get("if-none-match") == etag:
+                return 304, {"ETag": etag}, None
+            response_headers = {"ETag": etag}
+            if page == 1:
+                response_headers["Link"] = '</issues?filter=assigned&state=open&per_page=100&page=2>; rel="next"'
+            return 200, response_headers, rows
+        if path == "/user":
+            return 200, {}, {"login": "developer", "id": 42}
+        if path == f"/repos/{repo}":
+            return 200, {}, {"id": 1, "url": base_url + path, "full_name": repo, "permissions": {"push": True}, "default_branch": "main"}
+        if path == f"/repos/{repo}/branches":
+            return 200, {}, [{"name": "main", "protected": True}]
+        if path == f"/repos/{repo}/issues/1":
+            return 200, {}, dict(issue, url=base_url + path)
+        if path == f"/repos/{repo}/issues/2":
+            return 200, {}, dict(pull_row, url=base_url + path)
+        if path == f"/repos/{repo}/pulls":
+            return 200, {}, [dict(pull, url=base_url + path + "/2")]
+        if path == f"/repos/{repo}/pulls/2":
+            return 200, {}, dict(pull, url=base_url + path)
+        if path.endswith("/reviews"):
+            return 200, {}, reviews
+        if path.endswith(("/comments", "/timeline")):
+            return 200, {}, []
+        raise AssertionError(path)
+
+    monkeypatch.setattr(workflow, "STATE", tmp_path)
+    collect = Mock(wraps=workflow.collect_context)
+    monkeypatch.setattr(workflow, "collect_context", collect)
+    config = {"developer": "developer", "manager": "manager", "repositories": [repo]}
+    db = tmp_path / "queue.sqlite3"
+    queue = workflow.Queue(db)
+    with server(respond) as (github, requests):
+        base_url = github.client.requester.base_url
+        worker = workflow.Worker(config, github, queue)
+        worker.notification_polled_at = time.time()
+        worker.next_reconciliation = time.monotonic() + 600
+        worker.poll()
+        collect.assert_called_once()
+        job = queue.next()
+        assert job is not None
+        queue.update(job, "review")
+        assert queue.associated_issue(repo, 2) == 1
+        assert queue.db.execute("SELECT pull_id FROM associations WHERE repo=? AND issue=1", (repo,)).fetchone()[0] == "22"
+        baseline = queue.observations()
+        collect.reset_mock()
+        # The first page would remove the issue, but the second page fails.
+        pages[1] = ('"missing"', [])
+        fail_page = True
+        worker.next_responsibility = 0
+        worker.poll()
+        assert queue.responsibilities() == {(repo, 1)}
+        assert queue.observations() == baseline
+        assert queue.summary()[0]["state"] == "review"
+        collect.assert_not_called()
+        pages[1] = ('"issue"', [issue])
+        fail_page = False
+        pull_row["updated_at"] = "2026-12-24T21:01:00Z"
+        pages[2] = ('"pr-new"', [pull_row])
+        reviews.append({"id": 100, "state": "CHANGES_REQUESTED", "body": "Fix this", "user": {"login": "manager"}})
+        start = len(requests)
+        worker.next_responsibility = 0
+        worker.poll()
+        assert [request["status"] for request in requests[start : start + 2]] == [304, 200]
+        collect.assert_called_once()
+        job = queue.next()
+        assert job is not None and "Fix this" in job["context"]
+        queue.update(job, "review")
+        # Commit new feed observations and durable targets, then restart before collection.
+        pull_row["comments"] = 1
+        pages[2] = ('"pr-newer"', [pull_row])
+        reviews[0]["body"] = "Fix this differently"
+        worker.discover_responsibilities()
+        assert queue.db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0] == 1
+        queue.db.close()
+        github.discovery_cache.clear()
+        restarted_queue = workflow.Queue(db)
+        try:
+            restarted = workflow.Worker(config, github, restarted_queue)
+            restarted.notification_polled_at = time.time()
+            restarted.next_reconciliation = time.monotonic() + 600
+            collect.reset_mock()
+            restarted.poll()
+            collect.assert_called_once()
+            job = restarted_queue.next()
+            assert job is not None and "Fix this differently" in job["context"]
+            assert restarted_queue.db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0] == 0
+        finally:
+            restarted_queue.db.close()

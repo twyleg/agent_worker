@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Iterator
 from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -35,6 +36,8 @@ class FakeGitHub(workflow.GitHub):
             "html_url": "https://github.com/owner/project/issues/1",
             "assignees": [{"login": "developer"}],
             "labels": [],
+            "updated_at": "2026-12-24T21:00:00Z",
+            "comments": 0,
             "repository": {"full_name": "owner/project"},
         }
         self.comments: dict[int, list[dict[str, Any]]] = {1: [], 2: []}
@@ -52,7 +55,20 @@ class FakeGitHub(workflow.GitHub):
 
     def get_assigned_issues(self) -> list[dict[str, Any]]:
         self.discovery_calls.append(("issues", ""))
-        return copy.deepcopy([self.issue] if self.issue["state"] == "open" and self.issue["assignees"] else [])
+        assigned = [self.issue] if self.issue["state"] == "open" and self.issue["assignees"] else []
+        if self.pull and self.pull["state"] == "open" and any(user["login"] == self.login for user in self.pull.get("assignees", [])):
+            assigned.append(
+                dict(
+                    self.pull,
+                    id=200,
+                    repository=self.issue["repository"],
+                    pull_request={},
+                    labels=self.pull.get("labels", []),
+                    updated_at=self.pull.get("updated_at", "2026-12-24T21:00:00Z"),
+                    comments=self.pull.get("comments", 0),
+                )
+            )
+        return copy.deepcopy(assigned)
 
     def get_updated_notifications(self, since: str) -> list[dict[str, Any]]:
         self.discovery_calls.append(("notifications", since))
@@ -64,7 +80,14 @@ class FakeGitHub(workflow.GitHub):
             if path == "repos/owner/project/pulls":
                 self.pull = dict(body, number=2, state="open", html_url="https://github.com/owner/project/pull/2", merged_at=None, user={"login": "developer"})
                 self.pull["head"] = {"ref": workflow.branch_name(1), "repo": {"full_name": "owner/project"}}
+                self.pull["assignees"] = []
                 return self.pull
+            if path == "repos/owner/project/issues/2/assignees" and self.pull is not None:
+                assignees = self.pull.setdefault("assignees", [])
+                for login in body["assignees"]:
+                    if not any(user["login"] == login for user in assignees):
+                        assignees.append({"login": login})
+                return {}
             if path.endswith("/comments"):
                 number = int(path.split("/")[-2])
                 self.comments[number].append({"id": len(self.posts), "body": body["body"], "user": {"login": "developer"}})
@@ -91,7 +114,10 @@ class FakeGitHub(workflow.GitHub):
         if "/issues?" in path:
             return [self.issue] if self.issue["state"] == "open" and self.issue["assignees"] else []
         if "/pulls?" in path:
-            return [self.pull] if self.pull else []
+            head = parse_qs(urlsplit(path).query).get("head")
+            if head and self.pull and head != ["owner:" + self.pull["head"]["ref"]]:
+                return []
+            return [self.pull] if self.pull and ("state=all" in path or self.pull["state"] == "open") else []
         if path.endswith("/issues/1/timeline"):
             return copy.deepcopy(self.timeline)
         if path.endswith("/reviews"):
@@ -240,6 +266,8 @@ def test_issue_to_pr_and_review_followup_with_real_git(
     assert queue.summary()[0]["state"] == "review"
     assert git("show", "refs/heads/agent-worker/issue-1:feature.txt", cwd=local_remote) == "Version 1"
     assert "Closes #1" in github.pull["body"]
+    assert github.pull["assignees"] == [{"login": "developer"}]
+    assert queue.associated_issue("owner/project", 2) == 1
     assert any(path.endswith("requested_reviewers") and body == {"reviewers": ["manager"]} for path, body in github.posts)
     reconcile_poll(worker)
     assert queue.next() is None  # Own PR and issue comments do not trigger a turn.

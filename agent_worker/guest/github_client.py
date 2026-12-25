@@ -293,6 +293,9 @@ class GitHub:
             issue = repo.get_issue(int(tail[1]))
             if len(tail) == 2 and method == "GET":
                 return snapshot(issue)
+            if tail[2:] == ["assignees"] and method == "POST":
+                issue.add_to_assignees(*body["assignees"])
+                return None
             if tail[2:] == ["timeline"] and method == "GET" and pages:
                 return [snapshot(event) for event in issue.get_timeline()]
             if tail[2:] == ["comments"]:
