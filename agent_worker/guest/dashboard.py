@@ -264,6 +264,11 @@ def github_lines() -> list[tuple[str, int]]:
         jobs = state.get("jobs", [])
         counts = {name: sum(job["state"] == name for job in jobs) for name in ("queued", "waiting", "review", "failed")}
         lines = [(f"GITHUB | {phase}", CYAN)]
+        if "agent_id" in state:
+            agent = f"Agent ID {state['agent_id']}" if state["agent_id"] is not None else "Default agent"
+            lines.append((f"{agent} | {state.get('phase', phase)}", MUTED))
+        if "responsibility_interval" in state:
+            lines.append((f"Issues {state['responsibility_interval']}s | Notifications {state['notification_interval']}s", MUTED))
         if (path.parent / "poll-request").exists():
             lines.append(("Manual poll queued", YELLOW))
         if state.get("active"):

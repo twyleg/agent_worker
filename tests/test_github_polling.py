@@ -1,0 +1,427 @@
+"""Discovery scheduling, durable change detection and instance routing."""
+
+from __future__ import annotations
+
+import copy
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+from agent_worker.guest import github_review as review
+from agent_worker.guest import github_workflow as workflow
+from test_github_reviews import review_environment, result  # noqa: F401
+from test_github_workflow import CONFIG, environment, local_remote  # noqa: F401
+
+REPO = "owner/project"
+
+
+def labels(*names: str) -> list[dict[str, str]]:
+    return [{"name": name} for name in names]
+
+
+def notification(number: int, updated: str, kind: str = "Issue", thread: str = "1", comment: str = "1") -> dict[str, Any]:
+    url = f"https://api.github.com/repos/{REPO}/{'issues' if kind == 'Issue' else 'pulls'}/{number}"
+    return {
+        "id": thread,
+        "updated_at": updated,
+        "reason": "assign",  # The reason can remain unchanged even after PR feedback.
+        "repository": {"full_name": REPO},
+        "subject": {"type": kind, "url": url, "latest_comment_url": f"{url}/comments/{comment}"},
+    }
+
+
+def manager_comment(body: str = "Use JSON", identifier: int = 1) -> dict[str, Any]:
+    return {"id": identifier, "body": body, "user": {"login": "manager"}}
+
+
+def due_poll(worker: workflow.Worker, notifications: bool = True) -> None:
+    worker.next_responsibility = 0
+    if notifications:
+        worker.notification_polled_at = 0
+    worker.poll()
+
+
+def establish_baseline(worker: workflow.Worker) -> None:
+    worker.poll()
+    # New runnable work takes priority over startup reconciliation. Once the
+    # first investigation is recorded, complete the due reconciliation.
+    worker.poll()
+    assert worker.last_reconciliation is not None
+
+
+@pytest.mark.parametrize(
+    "names,agent,expected",
+    [
+        (("bug",), None, True),
+        (("enhancement",), "stable", False),
+        (("assigned_agent:dev",), None, False),
+        (("assigned_agent:dev",), "dev", True),
+        (("assigned_agent:dev",), "stable", False),
+        (("assigned_agent:dev", "bug"), "dev", True),
+        (("assigned_agent:dev", "assigned_agent:stable"), "dev", False),
+        (("assigned_agent:dev", "assigned_agent:stable"), None, False),
+        (("assigned_agent:",), None, False),
+        (("assigned_agent:",), "dev", False),
+    ],
+)
+def test_agent_assignment_rules(names: tuple[str, ...], agent: str | None, expected: bool) -> None:
+    assert workflow.matches_agent({"labels": labels(*names)}, agent) == expected
+    assert workflow.matches_agent({"labels": list(names)}, agent) == expected
+
+
+def test_responsibility_transfers_without_notifications(environment: Any, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    github, default, queue = environment
+    dev_queue = workflow.Queue(tmp_path / "dev.sqlite3")
+    dev = workflow.Worker(dict(CONFIG, agent_id="dev"), github, dev_queue)
+    try:
+        establish_baseline(default)
+        establish_baseline(dev)
+        assert queue.next() is not None and dev_queue.next() is None
+        github.issue["labels"] = labels("assigned_agent:dev")
+        due_poll(default, notifications=False)
+        due_poll(dev, notifications=False)
+        assert queue.next() is None and dev_queue.next() is not None
+        github.issue["labels"] = labels("assigned_agent:dev", "assigned_agent:stable")
+        due_poll(default, notifications=False)
+        due_poll(dev, notifications=False)
+        assert queue.next() is None and dev_queue.next() is None
+        assert "Ambiguous agent assignment" in caplog.text
+        github.issue["labels"] = labels("assigned_agent:stable")
+        due_poll(dev, notifications=False)
+        assert dev_queue.next() is None
+        github.issue["labels"] = labels("bug")
+        due_poll(default, notifications=False)
+        assert queue.next() is not None
+        assert github.notifications == []
+    finally:
+        dev_queue.db.close()
+
+
+def test_global_scope_filters_prs_and_wrong_account_and_preserves_baseline_on_failure(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    github, worker, queue = environment
+    other_repo = dict(github.issue, number=2, repository={"full_name": "other/project"})
+    pull: dict[str, Any] = dict(github.issue, number=3, pull_request={})
+    unassigned = dict(github.issue, number=4, assignees=[{"login": "someone"}])
+    assigned = dict(github.issue, repository_url="https://api.github.com/repos/Owner/Project")
+    assigned.pop("repository")
+    get_issues = Mock(return_value=[assigned, other_repo, pull, unassigned])
+    monkeypatch.setattr(github, "get_assigned_issues", get_issues)
+    establish_baseline(worker)
+    assert queue.responsibilities() == {(REPO, 1)}
+    get_issues.side_effect = RuntimeError("page 2 failed")
+    due_poll(worker)
+    assert queue.responsibilities() == {(REPO, 1)} and queue.next() is not None
+    get_issues.side_effect = None
+    get_issues.return_value = [dict(github.issue, labels=None)]
+    due_poll(worker)
+    assert queue.responsibilities() == {(REPO, 1)} and queue.next() is not None
+    get_issues.return_value = []
+    due_poll(worker)
+    assert not queue.responsibilities() and queue.next() is None
+
+
+def test_idle_discovery_only_calls_two_endpoints(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    github, worker, queue = environment
+    establish_baseline(worker)
+    api, items = Mock(side_effect=github.api), Mock(side_effect=github.items)
+    monkeypatch.setattr(github, "api", api)
+    monkeypatch.setattr(github, "items", items)
+    github.discovery_calls.clear()
+    due_poll(worker)
+    assert [endpoint for endpoint, _ in github.discovery_calls] == ["issues", "notifications"]
+    api.assert_not_called()
+    items.assert_not_called()
+    assert len(queue.summary()) == 1
+
+
+def test_independent_notification_schedule_manual_poll_and_persistence(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    github, worker, queue = environment
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(workflow.time, "time", lambda: now[0])
+    worker.config["interval"] = 10
+    github.notification_interval = 60
+    establish_baseline(worker)
+    assert worker.notification_interval == 60
+    assert [call[0] for call in github.discovery_calls] == ["issues", "notifications"]
+    for _ in range(5):
+        now[0] += 10
+        worker.poll(manual=True)
+    assert [call[0] for call in github.discovery_calls].count("issues") == 6
+    assert [call[0] for call in github.discovery_calls].count("notifications") == 1
+    restarted = workflow.Worker(worker.config.copy(), github, queue)
+    restarted.poll(manual=True)
+    assert restarted.notification_interval == 60
+    assert [call[0] for call in github.discovery_calls].count("notifications") == 1
+    now[0] += 10
+    github.notification_interval = 20
+    restarted.poll(manual=True)
+    assert restarted.notification_interval == 20
+    assert [call[0] for call in github.discovery_calls].count("notifications") == 2
+    before = len(github.discovery_calls)
+    now[0] += 20
+    restarted.next_responsibility = workflow.time.monotonic() + 10
+    restarted.poll()
+    assert [endpoint for endpoint, _ in github.discovery_calls[before:]] == ["notifications"]
+    github.retry_at = now[0] + 30
+    calls = len(github.discovery_calls)
+    with pytest.raises(workflow.RateLimitError):
+        restarted.poll(manual=True)
+    assert len(github.discovery_calls) == calls
+
+
+def test_changed_notification_queues_manager_feedback_and_deduplicates_old_versions(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    github, worker, queue = environment
+    establish_baseline(worker)
+    queue.update(queue.next(), "waiting")
+    github.comments[1] = [manager_comment()]
+    newer = notification(1, "2026-12-24T21:04:00Z", comment="2")
+    older = notification(1, "2026-12-24T21:01:00Z")
+    same_second = notification(1, "2026-12-24T21:04:00Z", comment="1")
+    github.notifications = [same_second, newer, older]
+    due_poll(worker)
+    assert queue.next() is not None
+    assert "Use JSON" in queue.next()["context"]
+    collect = Mock(side_effect=worker.investigate_issue)
+    monkeypatch.setattr(worker, "investigate_issue", collect)
+    due_poll(worker)
+    collect.assert_not_called()
+    github.comments[1][0]["body"] = "Actually use YAML"
+    github.notifications = [notification(1, "2026-12-24T21:05:00Z", comment="2")]
+    due_poll(worker)
+    collect.assert_called_once()
+    assert "Actually use YAML" in queue.next()["context"]
+    row = queue.db.execute("SELECT updated, comment_url FROM notifications WHERE thread='1'").fetchone()
+    assert row is not None
+    assert row[0].startswith("2026-12-24T21:05:00") and row[1].endswith("/2")
+
+
+def test_notification_cursor_and_target_survive_interruption(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    github, worker, queue = environment
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(workflow.time, "time", lambda: now[0])
+    worker.config["notification_overlap"] = 90
+    establish_baseline(worker)
+    queue.update(queue.next(), "waiting")
+    old_cursor = queue.setting("notification_cursor")
+    now[0] += 180
+    github.comments[1] = [manager_comment()]
+    github.notifications = [notification(1, "2026-12-24T21:05:00Z")]
+    worker.discover_notifications()  # Simulate interruption after committing the cursor, before collecting.
+    assert queue.setting("notification_cursor") == now[0]
+    assert github.discovery_calls[-1][1] == datetime.fromtimestamp(old_cursor - 90, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert queue.db.execute("SELECT count(*) FROM investigations").fetchone()[0] == 1
+    github.notifications = []
+    restarted_queue = workflow.Queue(workflow.STATE / "queue.sqlite3")
+    try:
+        restarted = workflow.Worker(worker.config.copy(), github, restarted_queue)
+        restarted.poll()
+        job = restarted_queue.next()
+        assert job is not None and "Use JSON" in job["context"]
+        assert restarted_queue.db.execute("SELECT count(*) FROM investigations").fetchone()[0] == 0
+    finally:
+        restarted_queue.db.close()
+
+
+def test_failed_target_is_retried_and_failed_notification_page_keeps_cursor(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    github, worker, queue = environment
+    establish_baseline(worker)
+    queue.update(queue.next(), "waiting")
+    old_cursor = queue.setting("notification_cursor")
+    original_notifications = github.get_updated_notifications
+    monkeypatch.setattr(github, "get_updated_notifications", Mock(side_effect=RuntimeError("page failed")))
+    due_poll(worker)
+    assert queue.setting("notification_cursor") == old_cursor
+    monkeypatch.setattr(github, "get_updated_notifications", original_notifications)
+    github.notifications = [notification(1, "2026-12-24T21:05:00Z")]
+    github.comments[1] = [manager_comment()]
+    original_investigation = worker.investigate_issue
+    monkeypatch.setattr(worker, "investigate_issue", Mock(side_effect=RuntimeError("context failure")))
+    due_poll(worker)
+    assert queue.db.execute("SELECT count(*) FROM investigations").fetchone()[0] == 1
+    assert queue.next() is None
+    monkeypatch.setattr(worker, "investigate_issue", original_investigation)
+    github.notifications = []
+    due_poll(worker)
+    assert queue.next() is not None
+    assert not worker.errors
+
+
+def test_consolidated_close_reopen_notification_and_reconciliation_of_deleted_feedback(environment: Any) -> None:
+    github, worker, queue = environment
+    establish_baseline(worker)
+    original = queue.next()
+    queue.update(original, "done")
+    github.timeline = [{"id": 80, "event": "closed"}, {"id": 81, "event": "reopened"}]
+    github.notifications = [notification(1, "2026-12-24T21:05:00Z")]
+    due_poll(worker)
+    reopened = queue.next()
+    assert reopened["id"] != original["id"]
+    assert json.loads(reopened["context"])["reopened"] == "81"
+    queue.update(reopened, "done")
+    github.comments[1] = [manager_comment()]
+    worker.next_reconciliation = 0
+    due_poll(worker)
+    changed = queue.next()
+    assert changed["id"] > reopened["id"]
+    queue.update(changed, "done")
+    github.comments[1] = []
+    worker.next_reconciliation = 0
+    due_poll(worker)
+    deleted = queue.next()
+    assert deleted["id"] > changed["id"] and deleted["fingerprint"] == reopened["fingerprint"]
+
+
+def test_observed_closure_and_reopening_without_notification(environment: Any) -> None:
+    github, worker, queue = environment
+    establish_baseline(worker)
+    previous = queue.next()
+    queue.update(previous, "waiting")
+    github.issue["state"] = "closed"
+    due_poll(worker, notifications=False)
+    assert not queue.responsibilities() and queue.next() is None
+    github.issue["state"] = "open"
+    github.timeline = [{"event": "reopened", "id": 88}]
+    due_poll(worker, notifications=False)
+    assert queue.next()["id"] != previous["id"]
+    queue.update(queue.next(), "review")
+    github.pull = dict(workflow_pull(), state="closed", merged_at="2026-12-24T21:01:00Z")
+    github.timeline.append({"event": "reopened", "id": 99})
+    worker.next_reconciliation = 0
+    due_poll(worker, notifications=False)
+    assert queue.next() is None and queue.summary()[0]["state"] == "done"
+
+
+def workflow_pull() -> dict[str, Any]:
+    return {
+        "id": 22,
+        "number": 2,
+        "state": "open",
+        "merged_at": None,
+        "labels": labels("assigned_agent:other"),
+        "user": {"login": "developer"},
+        "head": {"ref": workflow.branch_name(1), "repo": {"full_name": REPO}},
+    }
+
+
+def test_notification_without_published_manager_feedback_does_not_queue(environment: Any) -> None:
+    github, worker, queue = environment
+    github.pull = workflow_pull()
+    establish_baseline(worker)
+    queue.update(queue.next(), "review")
+    github.comments[1] = [{"id": 1, "body": "Own reply", "user": {"login": "developer"}}]
+    github.reviews = [dict(manager_comment("Unsubmitted", 5), state="PENDING")]
+    github.inline = [dict(manager_comment("Draft inline", 6), pull_request_review_id=5)]
+    github.notifications = [notification(2, "2026-12-24T21:05:00Z", kind="PullRequest")]
+    due_poll(worker)
+    assert queue.next() is None
+    assert len(queue.summary()) == 1
+
+
+def test_associated_pr_inherits_issue_labels_and_notification_finds_legacy_association(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    github, worker, queue = environment
+    worker.config["agent_id"] = "dev"
+    github.issue["labels"] = labels("assigned_agent:dev")
+    establish_baseline(worker)
+    queue.update(queue.next(), "review")
+    # A PR created by an earlier worker is discovered from the branch name.
+    github.pull = workflow_pull()
+    github.inline = [dict(manager_comment("Fix this"), path="code.py", line=1)]
+    github.notifications = [notification(2, "2026-12-24T21:05:00Z", kind="PullRequest")]
+    due_poll(worker)
+    assert queue.associated_issue(REPO, 2) == 1
+    assert "Fix this" in queue.next()["context"]
+    # With a persisted association, the next PR notification does not search by head.
+    items = Mock(side_effect=github.items)
+    monkeypatch.setattr(github, "items", items)
+    github.reviews = [dict(manager_comment("Update again", 2), state="CHANGES_REQUESTED")]
+    github.notifications = [notification(2, "2026-12-24T21:06:00Z", kind="PullRequest")]
+    due_poll(worker)
+    assert "Update again" in queue.next()["context"]
+    assert not any("pulls?" in call.args[0] for call in items.call_args_list)
+    github.comments[2] = [manager_comment("PR discussion", 3)]
+    github.notifications = [notification(2, "2026-12-24T21:07:00Z", kind="PullRequest")]
+    due_poll(worker)
+    assert "PR discussion" in queue.next()["context"]
+    github.issue["labels"] = labels("assigned_agent:other")
+    assert worker.current_context(queue.next()) is None
+
+
+@pytest.mark.parametrize("before_execution", [True, False])
+def test_issue_label_transfer_blocks_execution_and_publication(
+    environment: Any, local_remote: Path, monkeypatch: pytest.MonkeyPatch, before_execution: bool
+) -> None:
+    github, worker, queue = environment
+    github.issue["labels"] = labels("assigned_agent:dev")
+    worker.config["agent_id"] = "dev"
+    worker.poll()
+
+    def codex(path: Path, *args: Any) -> dict[str, str]:
+        (path / "feature.txt").write_text("Feature")
+        github.issue["labels"] = labels("assigned_agent:stable")
+        return {"status": "ready", "title": "Feature", "message": "Done"}
+
+    run = Mock(side_effect=codex)
+    monkeypatch.setattr(workflow, "run_codex", run)
+    if before_execution:
+        github.issue["labels"] = labels("assigned_agent:stable")
+    worker.execute(queue.next())
+    assert run.call_count == int(not before_execution)
+    assert queue.summary()[0]["state"] == "cancelled" and github.posts == []
+
+
+@pytest.mark.parametrize("stage", ["commit", "push"])
+def test_transfer_during_publication_stops_remaining_writes(environment: Any, local_remote: Path, monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    github, worker, queue = environment
+    github.issue["labels"] = labels("assigned_agent:dev")
+    worker.config["agent_id"] = "dev"
+    worker.poll()
+
+    def codex(path: Path, *args: Any) -> dict[str, str]:
+        (path / "feature.txt").write_text("Feature")
+        return {"status": "ready", "title": "Feature", "message": "Done"}
+
+    original_command = workflow.command
+
+    def command(*args: str, **kwargs: Any) -> str:
+        output = original_command(*args, **kwargs)
+        if args[:2] == ("git", stage):
+            github.issue["labels"] = labels("assigned_agent:stable")
+        return output
+
+    monkeypatch.setattr(workflow, "run_codex", codex)
+    monkeypatch.setattr(workflow, "command", command)
+    worker.execute(queue.next())
+    assert queue.summary()[0]["state"] == "cancelled" and github.posts == []
+    # Transfer after a local commit must also prevent the branch push.
+    branch = original_command("git", "branch", "--list", workflow.branch_name(1), cwd=local_remote)
+    assert bool(branch) == (stage == "push")
+
+
+@pytest.mark.parametrize("before_execution", [True, False])
+def test_standalone_review_notification_and_label_transfer(review_environment: Any, monkeypatch: pytest.MonkeyPatch, before_execution: bool) -> None:
+    github, worker, queue, human = review_environment
+    worker.config["agent_id"] = "dev"
+    github.request["labels"] = labels("assigned_agent:stable")
+    establish_baseline(worker)
+    assert queue.next() is None
+    github.request["labels"] = labels("assigned_agent:dev")
+    github.notifications = [notification(2, "2026-12-24T21:05:00Z", kind="PullRequest")]
+    due_poll(worker)
+    job = queue.next()
+    assert job["kind"] == "review"
+
+    def codex(*args: Any) -> dict[str, Any]:
+        github.request["labels"] = labels("assigned_agent:stable")
+        return result()
+
+    run = Mock(side_effect=codex)
+    monkeypatch.setattr(review, "run_review", run)
+    if before_execution:
+        github.request["labels"] = labels("assigned_agent:stable")
+    worker.execute_review(job)
+    assert run.call_count == int(not before_execution)
+    assert not github.published and queue.summary()[0]["state"] == "cancelled"

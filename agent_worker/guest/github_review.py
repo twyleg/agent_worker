@@ -8,6 +8,11 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .github_client import matches_agent
+else:
+    from github_client import matches_agent  # type: ignore[no-redef]
+
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -36,7 +41,9 @@ SCHEMA = {
 def context(github: Any, config: dict[str, Any], repo: str, pull: dict[str, Any]) -> dict[str, Any] | None:
     developer = config["developer"].lower()
     if (
-        pull["state"] != "open"
+        repo not in config["repositories"]
+        or not matches_agent(pull, config.get("agent_id"))
+        or pull["state"] != "open"
         or pull.get("draft")
         or pull["user"]["login"].lower() == developer
         or developer not in [user["login"].lower() for user in pull.get("requested_reviewers", [])]

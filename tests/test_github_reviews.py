@@ -12,7 +12,7 @@ import pytest
 
 from agent_worker.guest import github_review as review
 from agent_worker.guest import github_workflow as workflow
-from test_github_workflow import CONFIG, FakeGitHub, git, local_remote  # noqa: F401
+from test_github_workflow import CONFIG, FakeGitHub, git, local_remote, reconcile_poll  # noqa: F401
 
 
 class ReviewGitHub(FakeGitHub):
@@ -23,6 +23,7 @@ class ReviewGitHub(FakeGitHub):
             "number": 2,
             "state": "open",
             "draft": False,
+            "labels": [],
             "title": "Human feature",
             "body": "Review my code",
             "html_url": "https://github.com/owner/project/pull/2",
@@ -97,7 +98,7 @@ def test_requested_review_publishes_inline_findings_without_issue_assignment_or_
     monkeypatch.setattr(workflow, "command", record)
     codex = Mock(return_value=result())
     monkeypatch.setattr(review, "run_review", codex)
-    worker.poll()
+    reconcile_poll(worker)
     job = queue.next()
     assert job["kind"] == "review" and job["issue"] == 2
     worker.execute_review(job)
@@ -109,7 +110,7 @@ def test_requested_review_publishes_inline_findings_without_issue_assignment_or_
     assert not any(args[:2] in (("git", "push"), ("git", "commit")) for args in calls)
     assert git("rev-parse", "HEAD", cwd=human) == github.request["head"]["sha"]
     # COMMENT reviews may leave the reviewer requested; do not repeat automatically.
-    worker.poll()
+    reconcile_poll(worker)
     assert queue.next() is None
     codex.assert_called_once()
 
@@ -118,10 +119,10 @@ def test_explicit_rerequest_of_same_commit_creates_another_review(review_environ
     github, worker, queue, human = review_environment
     codex = Mock(return_value=result())
     monkeypatch.setattr(review, "run_review", codex)
-    worker.poll()
+    reconcile_poll(worker)
     worker.execute_review(queue.next())
     github.events.append({"id": 11, "event": "review_requested", "requested_reviewer": {"login": "developer"}})
-    worker.poll()
+    reconcile_poll(worker)
     worker.execute_review(queue.next())
     assert len(github.published) == 2 and codex.call_count == 2
     assert github.published[0]["commit_id"] == github.published[1]["commit_id"]
@@ -140,7 +141,7 @@ def test_changed_head_supersedes_review_without_publication(review_environment: 
         return result()
 
     monkeypatch.setattr(review, "run_review", codex)
-    worker.poll()
+    reconcile_poll(worker)
     first = queue.next()
     worker.execute_review(first)
     assert not github.published
@@ -160,7 +161,7 @@ def test_withdrawn_request_or_closed_pr_prevents_publication(review_environment:
         return result()
 
     monkeypatch.setattr(review, "run_review", codex)
-    worker.poll()
+    reconcile_poll(worker)
     worker.execute_review(queue.next())
     assert not github.published
     assert queue.summary()[0]["state"] == "cancelled"
@@ -180,7 +181,7 @@ def test_lost_review_response_is_idempotent_on_retry(review_environment: Any, mo
         return response
 
     monkeypatch.setattr(github, "api", lose_response)
-    worker.poll()
+    reconcile_poll(worker)
     job = queue.next()
     with pytest.raises(RuntimeError, match="Connection lost"):
         worker.execute_review(job)
@@ -194,11 +195,11 @@ def test_lost_review_response_is_idempotent_on_retry(review_environment: Any, mo
 
 def test_missing_request_does_not_cancel_review_as_an_unassigned_issue(review_environment: Any) -> None:
     github, worker, queue, human = review_environment
-    worker.poll()
-    worker.poll()
+    reconcile_poll(worker)
+    reconcile_poll(worker)
     assert queue.next()["kind"] == "review"
     github.request["requested_reviewers"] = []
-    worker.poll()
+    reconcile_poll(worker)
     assert queue.summary()[0]["state"] == "cancelled"
 
 
@@ -211,7 +212,7 @@ def test_review_eligibility_ignores_drafts_self_and_unrequested_prs(review_envir
         github.request["user"]["login"] = "developer"
     else:
         github.request["requested_reviewers"] = [{"login": "someone_else"}]
-    worker.poll()
+    reconcile_poll(worker)
     assert queue.next() is None
 
 
@@ -229,7 +230,7 @@ def test_worker_dispatches_review_task_kind(review_environment: Any, monkeypatch
 
 def test_review_request_survives_queue_restart(review_environment: Any) -> None:
     github, worker, queue, human = review_environment
-    worker.poll()
+    reconcile_poll(worker)
     other = workflow.Queue(workflow.STATE / "queue.sqlite3")
     try:
         job = other.next()
@@ -287,10 +288,10 @@ def test_base_movement_alone_does_not_repeat_a_completed_review(review_environme
     github, worker, queue, human = review_environment
     codex = Mock(return_value=result())
     monkeypatch.setattr(review, "run_review", codex)
-    worker.poll()
+    reconcile_poll(worker)
     worker.execute_review(queue.next())
     github.request["base"]["sha"] = "c" * 40
-    worker.poll()
+    reconcile_poll(worker)
     assert queue.next() is None
     assert len(github.published) == 1
     codex.assert_called_once()
