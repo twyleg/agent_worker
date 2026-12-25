@@ -89,6 +89,9 @@ def test_guest_bundle_from_git_and_sdist(tmp_path: Path) -> None:
     from email.parser import BytesParser
     from io import BytesIO
 
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
     root = Path(__file__).resolve().parents[1]
     direct = tmp_path / "direct"
     source = tmp_path / "source"
@@ -108,7 +111,8 @@ def test_guest_bundle_from_git_and_sdist(tmp_path: Path) -> None:
             metadata = BytesParser().parsebytes(guest.read(next(name for name in guest.namelist() if name.endswith(".dist-info/METADATA"))))
             assert metadata["Name"] == "agent_worker_guest"
             assert metadata["Version"] == manifest["version"]
-            assert "PyGithub" in str(metadata["Requires-Dist"])
+            dependencies = {canonicalize_name(Requirement(requirement).name) for requirement in metadata.get_all("Requires-Dist") or []}
+            assert {"pygithub", "simple-python-app"} <= dependencies
             assert "agent_worker_guest/project.py" not in guest.namelist()
             assert "agent_worker_guest/tmux.conf.local" in guest.namelist()
         manifests.append(manifest)
@@ -117,9 +121,15 @@ def test_guest_bundle_from_git_and_sdist(tmp_path: Path) -> None:
         environment = tmp_path / f"clean-{index}"
         venv.EnvBuilder(with_pip=True).create(environment)
         python = environment / "bin/python"
-        subprocess.run([str(python), "-m", "pip", "install", "--no-deps", str(wheel_path), str(guest_path)], check=True, capture_output=True)
-        host_version = subprocess.check_output([str(python), "-I", "-c", "import agent_worker; print(agent_worker.__version__)"], text=True)
+        subprocess.run([str(python), "-m", "pip", "install", str(guest_path)], check=True, capture_output=True)
+        subprocess.run([str(python), "-m", "pip", "check"], check=True, capture_output=True)
         guest_version = subprocess.check_output([str(environment / "bin/agent_worker_guest"), "--version"], text=True)
+        assert subprocess.check_output([str(environment / "bin/agent_worker_guest"), "--protocol"], text=True).strip() == "1"
+        help_output = subprocess.check_output([str(environment / "bin/agent_worker_guest"), "github", "--help"], text=True)
+        assert "configure" in help_output and "run" in help_output
+        subprocess.run([str(python), "-m", "pip", "install", str(wheel_path)], check=True, capture_output=True)
+        subprocess.run([str(python), "-m", "pip", "check"], check=True, capture_output=True)
+        host_version = subprocess.check_output([str(python), "-I", "-c", "import agent_worker; print(agent_worker.__version__)"], text=True)
         assert host_version.strip() == guest_version.strip() == manifest["version"]
     assert manifests[0] == manifests[1]
 

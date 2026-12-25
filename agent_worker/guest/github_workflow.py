@@ -1509,34 +1509,9 @@ def request_poll() -> str:
     return "Poll requested"
 
 
-def main(argv: list[str] | None = None) -> None:
+def handle_command(args: argparse.Namespace) -> None:
     os.umask(0o077)
     (CONFIG.parent / "github-protection-token").unlink(missing_ok=True)
-    parser = argparse.ArgumentParser(description=__doc__)
-    actions = parser.add_subparsers(dest="action", required=True)
-    configure = actions.add_parser("configure")
-    configure.add_argument("--developer", required=True)
-    configure.add_argument("--manager", required=True)
-    configure.add_argument("--interval", type=int, default=10)
-    configure.add_argument("--agent-id")
-    configure.add_argument("--reconciliation-interval", type=int, default=600)
-    configure.add_argument("--notification-overlap", type=int, default=60)
-    add = actions.add_parser("add")
-    add.add_argument("repository")
-    remove = actions.add_parser("remove")
-    remove.add_argument("repository")
-    login_parser = actions.add_parser("login")
-    login_parser.add_argument("--token-stdin", action="store_true")
-    actions.add_parser("check")
-    actions.add_parser("config")
-    actions.add_parser("status")
-    run = actions.add_parser("run")
-    run.add_argument("--once", action="store_true")
-    retry = actions.add_parser("retry")
-    retry.add_argument("job", type=int)
-    for action in ("start", "stop", "install"):
-        actions.add_parser(action)
-    args = parser.parse_args(argv)
     if args.action == "config":
         config = load_config()
         print(
@@ -1626,9 +1601,13 @@ def main(argv: list[str] | None = None) -> None:
             queue.db.close()
 
 
+def main(argv: list[str] | None = None) -> None:
+    from .cli import Application
+
+    result = Application().start(["github", *(sys.argv[1:] if argv is None else argv)])
+    if result:
+        raise SystemExit(result)
+
+
 if __name__ == "__main__":
-    try:
-        main()
-    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as problem:
-        print(f"ERROR: {problem}", file=sys.stderr)
-        sys.exit(1)
+    main()

@@ -415,7 +415,7 @@ def test_github_cli_handlers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     controller.action.assert_called_with("retry", once=False, job=3, repository=None)
 
 
-def test_guest_configures_instance_and_preserves_repository_registration(environment: Any) -> None:
+def test_guest_configures_instance_and_preserves_repository_registration(environment: Any, capsys: pytest.CaptureFixture[str]) -> None:
     workflow.main(["configure", "--developer", "developer", "--manager", "manager", "--agent-id", "dev"])
     config = workflow.load_config()
     assert config["agent_id"] == "dev" and config["interval"] == 10
@@ -423,8 +423,10 @@ def test_guest_configures_instance_and_preserves_repository_registration(environ
     assert config["reconciliation_interval"] == 600 and config["notification_overlap"] == 60
     workflow.main(["configure", "--developer", "developer", "--manager", "manager"])
     assert workflow.load_config()["agent_id"] is None
-    with pytest.raises(ValueError, match="Agent ID"):
+    with pytest.raises(SystemExit) as exc:
         workflow.main(["configure", "--developer", "developer", "--manager", "manager", "--agent-id", ""])
+    assert exc.value.code == 1
+    assert "Agent ID" in capsys.readouterr().err
 
 
 def test_new_manager_feedback_during_turn_defers_publication(environment: Any, local_remote: Path, monkeypatch: pytest.MonkeyPatch) -> None:

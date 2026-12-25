@@ -267,7 +267,7 @@ else:
     def install_release(self, name: str) -> Path:
         release = self.library / "releases" / name
         venv.EnvBuilder(with_pip=True).create(release)
-        subprocess.run([str(release / "bin/python"), "-m", "pip", "install", "--no-deps", str(self.wheel)], check=True, capture_output=True)
+        subprocess.run([str(release / "bin/python"), "-m", "pip", "install", str(self.wheel)], check=True, capture_output=True)
         (release / "identity.json").write_text(json.dumps(self.manifest))
         return release
 
