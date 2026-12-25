@@ -421,8 +421,11 @@ at subsequent VM boots; `github stop` disables that startup. Shutdown of the VM
 also stops work. Interrupted tasks are requeued at startup, with checkouts and
 completed Codex results retained. Failed tasks stay failed until explicitly retried
 or new manager feedback queues an updated task; publication retries reuse the
-completed result and existing PR. Replies have persistent markers to prevent
-repeat comments after a lost response. Git pushes are fast-forward only; divergent
+completed result and existing PR. Final issue replies include a hidden version 2
+marker containing the processed manager-context fingerprint and the published
+state (`waiting`, `review` or `done`). The publishing agent ID (null in default
+mode) and its local job ID are diagnostic metadata. An intermediate PR reply
+does not complete issue publication. Git pushes are fast-forward only; divergent
 branches need manual resolution. A Codex turn has a two-hour timeout.
 
 Guest state lives under `~/.local/state/agent-worker/github/`: `queue.sqlite3`,
@@ -459,10 +462,29 @@ finishes.
 The queue database retains notification thread versions, an overlapping UTC
 cursor, pending investigations, responsibilities, issue and PR observation
 baselines, and discovered issue-to-PR associations across restarts. Existing
-databases gain the observation table in place. First observations use the
-existing job fingerprints to avoid rerunning completed work. Failed or partial
+databases gain the observation table in place. During targeted investigation,
+reconciliation and pre-execution refresh, the worker checks the latest valid
+trailing final marker authored by the configured developer on the issue, ordered
+by GitHub comment creation time and ID. If its fingerprint matches the current
+manager conversation and published PR feedback, the worker records a local
+non-runnable job in the published state. This works with an empty database or
+after an agent assignment transfer. An older matching reply cannot override a
+newer valid result. Manager edits, deletions, reopening and new feedback still
+trigger normal job evaluation. Historical markers remain readable. A legacy
+reply linking the associated open PR in the worker's review-ready format
+recovers as `review`. Other matching legacy replies appear as `recovered` in
+`github status` and **Recovered (legacy)** in the dashboard, since their original
+state is ambiguous. A new manager comment can request another turn.
+
+Recovery uses the issue comments already fetched for context, so unchanged
+idle polling requires no additional API requests. Each instance retains its own
+SQLite queue, checkouts, job IDs and saved results. The pre-execution and
+pre-publication checks reduce duplicate work, but two instances that start
+before either publishes can still execute concurrently. Failed or partial
 discovery preserves the last complete responsibility and observation sets.
 Observation changes and their investigation targets are committed together.
+Comment collection failures, including incomplete pagination detected from the
+issue's comment count, leave investigations pending for retry.
 Conditional HTTP requests reuse cached pages
 for the same authenticated client and query. The worker uses ETags and, when an
 ETag is unavailable, Last-Modified. Changed notification `since` parameters

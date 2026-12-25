@@ -262,7 +262,7 @@ def github_lines() -> list[tuple[str, int]]:
         if phase != "stopped" and time.time() - state.get("heartbeat", 0) > 30:
             phase = "unavailable"
         jobs = state.get("jobs", [])
-        counts = {name: sum(job["state"] == name for job in jobs) for name in ("queued", "waiting", "review", "failed")}
+        counts = {name: sum(job["state"] == name for job in jobs) for name in ("queued", "waiting", "review", "failed", "recovered")}
         lines = [(f"GITHUB | {phase}", CYAN)]
         if "agent_id" in state:
             agent = f"Agent ID {state['agent_id']}" if state["agent_id"] is not None else "Default agent"
@@ -275,6 +275,8 @@ def github_lines() -> list[tuple[str, int]]:
             lines.append((state["active"], GREEN))
         lines.append((f"Queued {counts['queued']} | Wait {counts['waiting']}", MUTED))
         lines.append((f"Review {counts['review']} | Failed {counts['failed']}", YELLOW if counts["failed"] else MUTED))
+        if counts["recovered"]:
+            lines.append((f"Recovered {counts['recovered']} (legacy)", MUTED))
         lines.extend(
             (f"Next {'review PR' if job.get('kind') == 'review' else 'issue'}: {job['repo']}#{job['issue']}", MUTED) for job in jobs if job["state"] == "queued"
         )

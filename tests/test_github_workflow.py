@@ -90,7 +90,9 @@ class FakeGitHub(workflow.GitHub):
                 return {}
             if path.endswith("/comments"):
                 number = int(path.split("/")[-2])
-                self.comments[number].append({"id": len(self.posts), "body": body["body"], "user": {"login": "developer"}})
+                self.comments[number].append(
+                    {"id": len(self.posts), "body": body["body"], "user": {"login": "developer"}, "created_at": "2026-12-24T21:00:00Z"}
+                )
             return {}
         if path == "user":
             return {"login": self.login, "id": 42}

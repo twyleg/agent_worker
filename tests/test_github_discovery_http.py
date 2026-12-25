@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -194,12 +195,13 @@ def test_raw_discovery_rate_limits_share_existing_cooldown(status: int) -> None:
         assert len(requests) == 1
 
 
+@pytest.mark.parametrize("handled", [0, 15])
 def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, handled: int
 ) -> None:
     """Measure client/worker behavior locally without spending real GitHub quota."""
     repositories = [f"owner/project{number}" for number in range(11)]
-    assigned = [
+    assigned: list[dict[str, Any]] = [
         {
             "id": number,
             "number": number,
@@ -215,6 +217,30 @@ def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
         for number in range(1, 19)
     ]
     by_number = {issue["number"]: issue for issue in assigned}
+    published: dict[int, list[dict[str, Any]]] = {}
+    for issue in assigned[:handled]:
+        # Generate the fixture using the original fingerprint representation,
+        # independently of the recovery implementation.
+        context = {
+            "repository": issue["repository"]["full_name"],
+            "manager": "manager",
+            "issue": {key: issue.get(key) for key in ("number", "title", "body", "html_url")},
+            "comments": [],
+            "reviews": [],
+        }
+        digest = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+        number = issue["number"]
+        state = "review" if number == 1 else "waiting" if number % 2 == 0 else "done"
+        marker = {"version": 2, "job_id": 337, "agent_id": "stable", "state": state, "fingerprint": digest}
+        published[number] = [
+            {
+                "id": 1000 + number,
+                "user": {"login": "developer"},
+                "created_at": "2026-12-24T21:00:00Z",
+                "body": "Completed turn\n\n<!-- agent-worker:" + json.dumps(marker) + " -->",
+            }
+        ]
+        issue["comments"] = 1
     pull = {
         "id": 1001,
         "number": 101,
@@ -253,6 +279,8 @@ def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
             return 200, {}, dict(pull, url=f"{repo_url}/pulls/101")
         if suffix == "/issues/101":
             return 200, {}, dict(assigned[-1], url=f"{repo_url}/issues/101")
+        if re.fullmatch(r"/issues/\d+/comments", suffix):
+            return 200, {}, published.get(int(suffix.split("/")[2]), [])
         if suffix.endswith(("/comments", "/timeline", "/reviews")):
             return 200, {}, []
         if re.fullmatch(r"/issues/\d+", suffix):
@@ -276,6 +304,9 @@ def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
                 assert len(queue.observations()) == 19
                 assert queue.associated_issue(repositories[1], 101) == 1
                 assert len(queue.summary()) == 18
+                assert sum(job["state"] == "queued" for job in queue.summary()) == 18 - handled
+                assert sum(job["state"] in ("waiting", "review", "done") for job in queue.summary()) == handled
+                print(f"Fresh VM: {18 - handled} runnable, {handled} recovered")
                 assert worker.last_reconciliation is None  # Prioritize the newly runnable work.
                 start = time.monotonic()
                 worker.poll()
@@ -375,6 +406,8 @@ def test_worker_mixed_pages_partial_failure_and_restart(tmp_path: Path, monkeypa
             return 200, {}, dict(pull, url=base_url + path)
         if path.endswith("/reviews"):
             return 200, {}, reviews
+        if path == f"/repos/{repo}/issues/2/comments" and pull_row["comments"]:
+            return 200, {}, [{"id": 200, "body": "Updated discussion", "user": {"login": "developer"}}]
         if path.endswith(("/comments", "/timeline")):
             return 200, {}, []
         raise AssertionError(path)
@@ -442,3 +475,79 @@ def test_worker_mixed_pages_partial_failure_and_restart(tmp_path: Path, monkeypa
             assert restarted_queue.db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0] == 0
         finally:
             restarted_queue.db.close()
+
+
+@pytest.mark.parametrize("failure", ["page_error", "missing_next_link"])
+def test_failed_issue_comment_page_cannot_recover_older_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    repo = "owner/project"
+    issue = {
+        "id": 11,
+        "number": 1,
+        "state": "open",
+        "title": "Task",
+        "body": "Implement",
+        "assignees": [{"login": "developer"}],
+        "labels": [],
+        "repository": {"full_name": repo},
+        "updated_at": "2026-12-24T21:00:00Z",
+        "comments": 2,
+    }
+    digest = workflow.fingerprint(
+        {
+            "repository": repo,
+            "manager": "manager",
+            "issue": {key: issue.get(key) for key in ("number", "title", "body", "html_url")},
+            "comments": [],
+            "reviews": [],
+        }
+    )
+    first = {"id": 10, "created_at": "2026-12-24T21:00:00Z", "body": f"Response\n\n<!-- agent-worker:999:{digest} -->", "user": {"login": "developer"}}
+    second = dict(first, id=11, body=f"Newer response\n\n<!-- agent-worker:1:{'a' * 64} -->")
+    base_url = ""
+    fail_page = True
+
+    def respond(path: str, query: dict[str, list[str]], headers: dict[str, str]) -> Response:
+        if path == "/user":
+            return 200, {}, {"login": "developer", "id": 42}
+        if path == "/issues":
+            return 200, {}, [issue]
+        if path == "/notifications":
+            return 200, {}, []
+        if path == f"/repos/{repo}":
+            return 200, {}, {"id": 1, "url": base_url + path, "full_name": repo, "default_branch": "main", "permissions": {"push": True}}
+        if path == f"/repos/{repo}/branches":
+            return 200, {}, [{"name": "main", "protected": True}]
+        if path == f"/repos/{repo}/issues/1":
+            return 200, {}, dict(issue, url=base_url + path)
+        if path == f"/repos/{repo}/issues/1/comments":
+            if query.get("page") == ["2"]:
+                return (500, {}, {"message": "page failed"}) if fail_page else (200, {}, [second])
+            if fail_page and failure == "missing_next_link":
+                return 200, {}, [first]
+            return 200, {"Link": f'<{base_url}{path}?page=2>; rel="next"'}, [first]
+        if path.endswith(("/timeline", "/pulls")):
+            return 200, {}, []
+        raise AssertionError(path)
+
+    monkeypatch.setattr(workflow, "STATE", tmp_path)
+    config = {"developer": "developer", "manager": "manager", "repositories": [repo]}
+    db = tmp_path / "queue.sqlite3"
+    with server(respond) as (github, requests):
+        base_url = github.client.requester.base_url
+        queue = workflow.Queue(db)
+        try:
+            workflow.Worker(config, github, queue).poll()
+            assert queue.summary() == []
+            assert queue.db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0] == 1
+            if failure == "page_error":
+                assert any(request["status"] == 500 and request["query"].get("page") == ["2"] for request in requests)
+        finally:
+            queue.db.close()
+        fail_page = False
+        queue = workflow.Queue(db)
+        try:
+            workflow.Worker(config, github, queue).poll()
+            assert queue.next() is not None and queue.summary()[0]["state"] == "queued"
+            assert queue.db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0] == 0
+        finally:
+            queue.db.close()
