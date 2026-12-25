@@ -16,16 +16,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-if __package__:
-    from .codex_usage import read_usage
-    from .github_workflow import request_poll
-else:
-    from codex_usage import read_usage as standalone_read_usage
+from .codex_usage import read_usage
+from .github_workflow import request_poll
+from .deployment import active_release, atomic_write, heartbeat_fresh, live, process_identity, same_release, startup_identity, state_dir
 
-    read_usage = standalone_read_usage
-    from github_workflow import request_poll as standalone_request_poll
+IDENTITY: dict[str, Any] = {}
 
-    request_poll = standalone_request_poll
+
+def register_runtime() -> None:
+    IDENTITY.update(startup_identity())
+    if not IDENTITY:
+        return
+    pid = os.getpid()
+    atomic_write(state_dir() / "dashboards" / f"{pid}.json", json.dumps(dict(process_identity(pid), identity=IDENTITY)))
+
 
 INTERVAL = 10
 GREEN, RED, YELLOW, CYAN, MUTED = range(1, 6)
@@ -259,11 +263,15 @@ def github_lines() -> list[tuple[str, int]]:
     try:
         state = json.loads(path.read_text())
         phase = state.get("state", "unknown")
-        if phase != "stopped" and time.time() - state.get("heartbeat", 0) > 30:
+        if phase != "stopped" and (not heartbeat_fresh(state) or ("identity" in state and not live(state))):
             phase = "unavailable"
         jobs = state.get("jobs", [])
         counts = {name: sum(job["state"] == name for job in jobs) for name in ("queued", "waiting", "review", "failed", "recovered")}
         lines = [(f"GITHUB | {phase}", CYAN)]
+        identity = state.get("identity") or {}
+        if phase in ("idle", "working") and identity:
+            mismatch = not same_release(identity, active_release())
+            lines.append((f"v{identity['version']}" + (" | restart" if mismatch else ""), YELLOW if mismatch else MUTED))
         if "agent_id" in state:
             agent = f"Agent ID {state['agent_id']}" if state["agent_id"] is not None else "Default agent"
             lines.append((f"{agent} | {state.get('phase', phase)}", MUTED))
@@ -307,6 +315,9 @@ def draw(
         clock = [datetime.datetime.now().strftime("%H:%M:%S").center(width)]
     # Keep workflow state and queue near the top even in compact panes.
     rows = [[(line, color)] for text, color in github_lines() for line in textwrap.wrap(text, max(1, width))]
+    if IDENTITY:
+        mismatch = not same_release(IDENTITY, active_release())
+        rows.append([(f"Guest v{IDENTITY['version']}" + (" | restart" if mismatch else ""), YELLOW if mismatch else MUTED)])
     load = " ".join(f"{value:.1f}" for value in os.getloadavg())
     heading = f"SYSTEM | {os.cpu_count()} cores | load {load}"
     if len(heading) > width:
@@ -371,6 +382,7 @@ def dashboard(screen: InteractiveScreen) -> None:
     scroll = 0
     notice = ""
     notice_until = 0.0
+    register_runtime()
     try:
         while True:
             now = time.monotonic()
@@ -406,6 +418,8 @@ def dashboard(screen: InteractiveScreen) -> None:
                 scroll = 0
     finally:
         poller.stop.set()
+        if IDENTITY:
+            (state_dir() / "dashboards" / f"{os.getpid()}.json").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

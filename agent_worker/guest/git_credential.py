@@ -4,12 +4,7 @@ from __future__ import annotations
 
 import sys
 
-if __package__:
-    from .github_client import read_token
-else:
-    from github_client import read_token as standalone_read_token
-
-    read_token = standalone_read_token
+from .github_client import read_token
 
 
 def main() -> None:

@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import io
 import ipaddress
-import shlex
 import subprocess
-import tarfile
 from pathlib import Path
 from typing import Unpack
 
 from agent_worker.settings import Settings
+from agent_worker import guest_release
 from agent_worker.system import (
     CommandArg,
     Runner,
@@ -153,27 +151,13 @@ class VM:
         print(f"Removed '{settings.vm_name}'. Kept the downloaded ISO and dedicated VM SSH key.")
 
     def connect(self) -> None:
-        payload = io.BytesIO()
-        with tarfile.open(fileobj=payload, mode="w") as archive:
-            for name in (
-                "workspace.py",
-                "dashboard.py",
-                "codex_usage.py",
-                "configure_codex.py",
-                "github_workflow.py",
-                "github_client.py",
-                "git_credential.py",
-                "github_review.py",
-            ):
-                archive.add(GUEST_DIR / name, arcname=name)
-            for name in ("tmux.conf", "tmux.conf.local", "codex.config.toml"):
-                archive.add(self.settings.resource_dir / name, arcname=name)
-        self.ssh(
-            'umask 077; mkdir -p "$HOME/.local/lib/agent-worker" && tar -xf - -C "$HOME/.local/lib/agent-worker"',
-            input=payload.getvalue(),
-        )
-        self.ssh('exec python3 "$HOME/.local/lib/agent-worker/workspace.py"', tty=True)
+        self.ssh(guest_release.guest_command("workspace"), tty=True)
 
     def usage(self, json: bool = False) -> None:
-        command = shlex.join(["python3", "-", *(["--json"] if json else [])])
-        self.ssh(command, input=(GUEST_DIR / "codex_usage.py").read_text())
+        self.ssh(guest_release.guest_command("usage", *(["--json"] if json else [])))
+
+    def upgrade(self, force: bool = False, restart: bool = False, ip: str | None = None) -> None:
+        guest_release.upgrade(self, force, restart, ip)
+
+    def version(self) -> None:
+        guest_release.version(self)

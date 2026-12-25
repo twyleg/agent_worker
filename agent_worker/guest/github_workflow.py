@@ -1,10 +1,9 @@
-"""Opt-in GitHub workflow. Standalone, guest service using PyGithub."""
+"""Opt-in GitHub workflow using PyGithub."""
 
 from __future__ import annotations
 
 import argparse
 import shlex
-import venv
 import contextlib
 import fcntl
 import hashlib
@@ -24,16 +23,9 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import quote, urlsplit
 
-if __package__:
-    from .github_client import DEPENDENCY, GitHub, RateLimitError, matches_agent, prompt_token, save_token
-    from . import github_review
-else:
-    from github_client import DEPENDENCY, GitHub, RateLimitError, matches_agent, prompt_token, save_token  # type: ignore[no-redef]
-    import github_review as standalone_github_review
-
-    github_review = standalone_github_review
-
-VENV = Path.home() / ".local/lib/agent-worker/github-venv"
+from .github_client import GitHub, RateLimitError, matches_agent, prompt_token, save_token
+from . import github_review
+from .deployment import active_release, heartbeat_fresh, install_unit, live, lock, process_identity, restart_requested, service_runtime, startup_identity
 
 CONFIG = Path.home() / ".config/agent-worker/github.json"
 STATE = Path.home() / ".local/state/agent-worker/github"
@@ -72,7 +64,8 @@ def command(*args: str, cwd: Path | None = None, input: str | None = None, timeo
     if args[0] == "git":
         # Reset inherited helpers, including an old gh helper. The helper emits
         # the token only through Git's credential pipe for github.com HTTPS.
-        helper = "!" + shlex.join([sys.executable, str(Path(__file__).with_name("git_credential.py"))])
+        flags = ["-I"] if __package__ == "agent_worker_guest" else []
+        helper = "!" + shlex.join([sys.executable, *flags, "-m", f"{__package__}.git_credential"])
         environment = dict(
             os.environ,
             GIT_TERMINAL_PROMPT="0",
@@ -624,6 +617,9 @@ class Worker:
         self.stop = threading.Event()
         self.snapshot_lock = threading.Lock()
         self.snapshot: dict[str, Any] = {}
+        self.identity = startup_identity()
+        self.process = process_identity(os.getpid())
+        self.refresh_requested = False
 
     def publish_status(self) -> None:
         with self.snapshot_lock:
@@ -652,7 +648,8 @@ class Worker:
             dict(
                 self.snapshot,
                 heartbeat=time.time(),
-                pid=os.getpid(),
+                identity=self.identity,
+                **self.process,
                 state="working" if self.active or self.snapshot.get("phase") in ("lightweight polling", "targeted context", "reconciliation") else "idle",
                 poll_requested=(STATE / "poll-request").exists(),
             ),
@@ -1365,9 +1362,14 @@ class Worker:
         LOGGER.info("Manual poll requested from dashboard; polling now")
         return True
 
+    def should_restart(self) -> bool:
+        return bool(self.identity) and restart_requested(self.process, STATE)
+
     def wait_for_poll(self, delay: float) -> bool:
         deadline = time.monotonic() + delay
         while not self.stop.is_set():
+            if self.should_restart():
+                return False
             if self.consume_poll_request():
                 return True
             remaining = deadline - time.monotonic()
@@ -1398,6 +1400,9 @@ class Worker:
         try:
             manual = False
             while not self.stop.is_set():
+                if self.should_restart():
+                    self.refresh_requested = True
+                    return
                 manual = self.consume_poll_request() or manual
                 try:
                     self.poll(manual=manual)
@@ -1406,12 +1411,21 @@ class Worker:
                     self.errors["poll"] = str(error)
                     self.phase = "rate-limit cooldown" if isinstance(error, RateLimitError) else "idle"
                     LOGGER.error("Poll failed; no work will start: %s", error)
-                job = self.queue.next(set(self.errors))
-                if job and not self.errors.get("poll") and job["repo"] not in self.errors:
-                    self.phase = "job execution"
-                    self.active = ("Review PR " if job["kind"] == "review" else "") + f"{job['repo']}#{job['issue']}"
-                    self.queue.update(job, "running")
-                    self.publish_status()
+                # Serialize the restart request and the decision to claim work.
+                # Once claimed, finish the job and persist its result normally.
+                with lock(STATE / "restart.lock"):
+                    if self.should_restart():
+                        self.refresh_requested = True
+                        return
+                    job = self.queue.next(set(self.errors))
+                    if job and (self.errors.get("poll") or job["repo"] in self.errors):
+                        job = None
+                    if job:
+                        self.phase = "job execution"
+                        self.active = ("Review PR " if job["kind"] == "review" else "") + f"{job['repo']}#{job['issue']}"
+                        self.queue.update(job, "running")
+                        self.publish_status()
+                if job:
                     job_started = time.monotonic()
                     try:
                         if job["kind"] == "review":
@@ -1430,6 +1444,9 @@ class Worker:
                 else:
                     LOGGER.info("No runnable job: %s", "poll/repository errors block queued work" if self.errors else "queue is empty")
                 self.publish_status()
+                if self.should_restart():
+                    self.refresh_requested = True
+                    return
                 if once:
                     return
                 now = time.monotonic()
@@ -1446,7 +1463,10 @@ class Worker:
         finally:
             self.stop.set()
             thread.join(timeout=6)
-            atomic_json(STATE / "status.json", dict(self.snapshot, state="stopped", phase="stopped", heartbeat=time.time(), active=None))
+            atomic_json(
+                STATE / "status.json",
+                dict(self.snapshot, identity=self.identity, **self.process, state="stopped", phase="stopped", heartbeat=time.time(), active=None),
+            )
             LOGGER.info("GitHub workflow stopped")
 
 
@@ -1465,8 +1485,9 @@ def status() -> dict[str, Any]:
     if not (STATE / "status.json").exists():
         return {"state": "disabled", "jobs": [], "errors": {}}
     result: dict[str, Any] = json.loads((STATE / "status.json").read_text())
-    if result.get("state") != "stopped" and time.time() - result.get("heartbeat", 0) > 30:
+    if result.get("state") != "stopped" and (not heartbeat_fresh(result) or ("identity" in result and not live(result))):
         result["state"] = "unavailable"
+    result["restart_pending"] = result.get("state") in ("idle", "working") and restart_requested(result, STATE)
     return result
 
 
@@ -1506,7 +1527,6 @@ def main(argv: list[str] | None = None) -> None:
     remove.add_argument("repository")
     login_parser = actions.add_parser("login")
     login_parser.add_argument("--token-stdin", action="store_true")
-    actions.add_parser("bootstrap")
     actions.add_parser("check")
     actions.add_parser("config")
     actions.add_parser("status")
@@ -1517,25 +1537,6 @@ def main(argv: list[str] | None = None) -> None:
     for action in ("start", "stop", "install"):
         actions.add_parser(action)
     args = parser.parse_args(argv)
-    if args.action == "bootstrap":
-        python = VENV / "bin/python"
-        if not python.exists():
-            venv.EnvBuilder(with_pip=True).create(VENV)
-        # Avoid network/package resolution when this dependency is already installed.
-        ready = subprocess.run(
-            [str(python), "-c", "from importlib.metadata import version; assert version('PyGithub').startswith('2.10.')"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if ready.returncode:
-            subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", DEPENDENCY], check=True)
-        return
-    if args.action == "run" and Path(sys.prefix) != VENV:
-        # Existing service files may still refer to /usr/bin/python3 after an upgrade.
-        python = VENV / "bin/python"
-        if not python.exists():
-            raise RuntimeError("Guest GitHub environment missing; run github configure on the host")
-        os.execv(str(python), [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
     if args.action == "config":
         config = load_config()
         print(
@@ -1548,23 +1549,13 @@ def main(argv: list[str] | None = None) -> None:
         )
         return
     if args.action == "status":
-        print(json.dumps(status(), indent=2))
+        print(json.dumps(dict(status(), installed_guest=active_release(), service_runtime=service_runtime()), indent=2))
         return
     if args.action in ("start", "stop"):
         command("systemctl", "--user", "enable" if args.action == "start" else "disable", "--now", SERVICE)
         return
     if args.action == "install":
-        unit = Path.home() / ".config/systemd/user" / SERVICE
-        unit.parent.mkdir(parents=True, exist_ok=True)
-        # systemd has its own quoting and %-specifier rules.
-        helper = str(Path(__file__).resolve()).replace("%", "%%").replace('"', '\\"')
-        executable = sys.executable.replace("%", "%%").replace('"', '\\"')
-        unit.write_text(
-            "[Unit]\nDescription=Agent Worker GitHub workflow\nAfter=network-online.target\n\n[Service]\nType=simple\n"
-            f'ExecStart="{executable}" "{helper}" run\n'
-            "Restart=on-failure\nRestartSec=30\nKillMode=control-group\nTimeoutStopSec=20\nUMask=0077\n\n[Install]\nWantedBy=default.target\n"
-        )
-        command("systemctl", "--user", "daemon-reload")
+        install_unit()
         return
     with exclusive(STATE / "worker.lock"):
         if args.action == "configure":
@@ -1629,6 +1620,8 @@ def main(argv: list[str] | None = None) -> None:
             worker = Worker(config, github, queue)
             signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
             worker.run(args.once)
+            if worker.refresh_requested:
+                raise SystemExit(75)
         finally:
             queue.db.close()
 

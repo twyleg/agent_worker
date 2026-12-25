@@ -1,4 +1,4 @@
-"""PyGithub adapter and token storage shared by the host and standalone guest."""
+"""PyGithub adapter and token storage shared by the host and packaged guest."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
-DEPENDENCY = "PyGithub~=2.10.0"
 TOKEN_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "agent-worker/github-token"
 TOKEN_ENV = "AGENT_WORKER_GITHUB_TOKEN"
 

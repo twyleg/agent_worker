@@ -504,7 +504,7 @@ def test_guest_checks_protected_flag_without_administration_access(environment: 
     assert calls
 
 
-def test_add_refreshes_guest_helper_and_verifies_policy_on_host(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_add_uses_installed_guest_and_verifies_policy_on_host(monkeypatch: pytest.MonkeyPatch) -> None:
     vm = Mock()
     vm.ssh.return_value = subprocess.CompletedProcess([], 0, json.dumps(CONFIG), "")
     github = FakeGitHub()
@@ -512,9 +512,8 @@ def test_add_refreshes_guest_helper_and_verifies_policy_on_host(monkeypatch: pyt
     monkeypatch.setattr(host, "GitHub", lambda: github)
     controller = GitHubWorkflow(vm)
     controller.add("owner/project", False, None)
-    upload, config, registration = vm.ssh.call_args_list
-    assert "tar -xf" in upload.args[0]
-    assert isinstance(upload.kwargs["input"], bytes)
+    config, registration = vm.ssh.call_args_list
+    assert "agent_worker_guest" in config.args[0]
     assert config.args[0].endswith(" config") and config.kwargs["capture"]
     assert registration.args[0].endswith(" add owner/project")
 
@@ -570,7 +569,7 @@ def test_host_check_uses_manager_credentials_without_guest_policy_api(monkeypatc
     monkeypatch.setattr(host, "GitHub", lambda: github)
     GitHubWorkflow(vm).action("check")
     assert "full protection policy verified on the host" in capsys.readouterr().out
-    assert len(vm.ssh.call_args_list) == 2  # Upload and read non-secret guest config.
+    assert len(vm.ssh.call_args_list) == 1  # Read non-secret guest config.
     github.protection["required_pull_request_reviews"]["required_approving_review_count"] = 0
     with pytest.raises(RuntimeError, match="approving review"):
         GitHubWorkflow(vm).action("check")
@@ -877,3 +876,43 @@ def test_service_shortcuts_dispatch_directly_to_ssh(action: str, remote: str, mo
     monkeypatch.setattr("agent_worker.main.VM", lambda settings: vm)
     assert Application().start(["github", action]) == 0
     vm.ssh.assert_called_once_with(remote)
+
+
+def test_deferred_restart_finishes_job_before_claiming_next(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, worker, queue = environment
+    worker.identity = {"sha256": "a" * 64, "version": "1.0", "release": "/old"}
+    queue.enqueue({"repository": "owner/project", "issue": {"number": 1, "body": "first"}})
+    queue.enqueue({"repository": "owner/project", "issue": {"number": 2, "body": "second"}})
+    monkeypatch.setattr(worker, "poll", Mock())
+
+    def execute(job: Any) -> None:
+        assert job["issue"] == 1
+        # The deployment requests a restart while this job is active.
+        assert worker.active == "owner/project#1"
+        workflow.atomic_json(workflow.STATE / "restart-request.json", worker.process)
+        queue.update(job, "done")
+
+    monkeypatch.setattr(worker, "execute", Mock(side_effect=execute))
+    worker.run()
+    assert worker.refresh_requested
+    worker.execute.assert_called_once()
+    assert [job["state"] for job in queue.summary()] == ["done", "queued"]
+    status = workflow.status()
+    assert status["state"] == "stopped"
+    assert status["identity"] == worker.identity
+
+
+def test_pending_restart_before_claim_preserves_queue(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, worker, queue = environment
+    worker.identity = {"sha256": "a" * 64, "version": "1.0"}
+    queue.enqueue({"repository": "owner/project", "issue": {"number": 1, "body": "first"}})
+
+    def poll(**kwargs: Any) -> None:
+        workflow.atomic_json(workflow.STATE / "restart-request.json", worker.process)
+
+    monkeypatch.setattr(worker, "poll", poll)
+    monkeypatch.setattr(worker, "execute", Mock())
+    worker.run()
+    assert worker.refresh_requested
+    worker.execute.assert_not_called()
+    assert queue.next()["state"] == "queued"

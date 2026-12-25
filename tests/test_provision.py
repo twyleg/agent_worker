@@ -91,6 +91,7 @@ def prepare_create(p: Provisioner) -> None:
     setattr(p, "install", Mock())
     setattr(p, "wait", Mock(return_value="192.168.122.10"))
     setattr(p.vm, "ssh", Mock(return_value=subprocess.CompletedProcess([], 0, "codex test-version", "")))
+    setattr(p.vm, "upgrade", Mock())
 
 
 def host_patches() -> ExitStack:
@@ -113,6 +114,7 @@ def test_create_pipeline_and_private_credentials(tmp_path: Path) -> None:
     with host_patches():
         p.create()
     cast(Mock, p.install).assert_called_once_with(cast(Mock, p.download_iso).return_value)
+    cast(Mock, p.vm.upgrade).assert_called_once_with(ip="192.168.122.10")
     cast(Mock, p.runner.run).assert_any_call("sudo", "pacman", "-S", "--needed", "--noconfirm", *load_packages(p.settings.resource_dir / "host_packages_list"))
     assert p.settings.password_file.stat().st_mode & 0o777 == 0o600
     assert p.settings.state_dir.stat().st_mode & 0o777 == 0o700

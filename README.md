@@ -54,6 +54,65 @@ existing pipx-managed `agent-worker` installation; it does not convert a pip or
 source-checkout installation to pipx. VM provisioning and guest services are not
 restarted by this command.
 
+## Host and VM upgrades
+
+The host wheel bundles a separately installable `agent_worker_guest` wheel with
+the same Versioneer package version and a SHA-256 manifest for the finished
+guest artifact. Provisioning installs it automatically in a new VM. Upgrade
+existing VMs explicitly, including VMs created before guest packaging was introduced.
+
+```bash
+agent_worker upgrade               # Upgrade the host pipx package
+agent_worker version               # Inspect the host, VM and running components
+agent_worker vm upgrade            # Verify and activate the bundled guest
+agent_worker vm upgrade --restart  # Also refresh running components safely
+agent_worker vm upgrade --force    # Create a new release even for identical bytes
+```
+
+Combine `--force` and `--restart` when needed. The guest is installed as the VM
+user in a final virtual environment below
+`~/.local/lib/agent-worker/releases/`. Deployments are serialized and pip installs
+the transferred, verified wheel and its dependencies. The installer checks the
+environment and entry point before atomically switching `current`. Matching
+healthy artifacts are reused. The full digest distinguishes different dirty
+builds that share a package version, and `version` displays a short digest for
+each installed and running release. The `--version` shortcut still displays the
+host version only. If the VM is offline, local version information is available.
+
+A normal VM upgrade leaves running GitHub jobs and dashboard panes pinned to
+their original release. A subsequent `vm upgrade --restart` can refresh those
+components without reinstalling. The GitHub service drains its current job
+through result persistence before restarting under systemd. Busy workers report
+a pending restart. Run `agent_worker version` again to verify the replacement.
+Stopped or disabled services remain stopped or disabled. A legacy service cannot
+cooperate with the drain request. Monitor the job with `github log` until it
+finishes, then explicitly run `agent_worker github restart-service` when safe.
+Only managed dashboard panes are respawned, retaining their working directory
+and the other panes. The independent Codex CLI version is also displayed.
+
+Migration updates the existing user unit for future launches, preserving its
+enablement, credentials, repositories, queue, job history, Codex settings and
+tmux overrides. Old script files and the old GitHub environment are retained so
+legacy processes can finish. Guest configuration, state and locks are outside
+release directories. The privileged project mount helper remains installed
+separately by provisioning or root guest setup.
+
+If a transfer, checksum or installation fails, the current release remains
+active. Previous releases are retained, so even a forced reinstall never
+overwrites an environment that is in use. To restore the last working packaged
+release, use the previous release's entry point through SSH:
+
+```bash
+agent_worker vm ssh 'p=$(readlink -f "$HOME/.local/lib/agent-worker/previous") && "$p/bin/python" -I "$p/bin/agent_worker_guest" rollback --restart'
+agent_worker version
+```
+
+This validates the previous release, swaps the active and previous links and
+requests the same safe refresh. Omit `--restart` to leave running components
+alone. The host still bundles its original target, so version inspection will
+show the rolled-back guest as different from that target. Inspect the GitHub
+journal with `agent_worker github log` if a replacement fails to start.
+
 ## Shell completion
 
 Completion covers subcommands, option names, fixed choices, directories and
@@ -170,13 +229,16 @@ Create two personal access tokens, each under its own account:
 See [GitHub's token documentation and collaborator limitations](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
 
 ```bash
-# If upgrading an existing installation, first stop the worker:
+# Ensure the bundled guest is installed if the VM predates guest packaging:
+agent_worker vm upgrade
+
+# Stop the worker before changing its configuration, when no job is active:
 agent_worker github stop
 
 # This hidden token prompt runs locally; the manager token stays on the host:
 agent_worker github login --host
 
-# Installs/updates the guest Python environment; preserves registered repositories:
+# Configures the user service and preserves registered repositories:
 agent_worker github configure --developer YOUR_MACHINE_ACCOUNT --manager YOUR_USERNAME
 
 # This hidden token prompt runs inside the VM as the machine account:
@@ -187,9 +249,8 @@ On a fresh setup, omit `github stop`. Both login commands validate the token wit
 GitHub before saving it; the guest also checks that it belongs to the configured
 developer. Host add/check commands enforce the configured manager identity.
 `github configure` installs a systemd user service and enables guest user lingering,
-but leaves polling disabled on a fresh setup. The guest environment lives at
-`~/.local/lib/agent-worker/github-venv`; host dependencies never need to be copied
-from the host Python installation into the VM.
+but leaves polling disabled on a fresh setup. It uses the active packaged guest
+environment. The host continues to perform its own repository protection checks.
 
 Tokens are stored separately on each machine at
 `${XDG_CONFIG_HOME:-~/.config}/agent-worker/github-token`, with mode `0600`. They are
@@ -376,11 +437,11 @@ change between the final check and publication; GitHub enforces branch protectio
 The workspace's top-right dashboard shows GitHub activity, queued issues, questions
 waiting for your answer, PRs awaiting review and failures alongside system and
 Codex usage. The queue summary stays near the top in compact panes; use Up/Down
-or j/k in the dashboard for longer lists. Reconnect with `vm connect` to upload
-updated helpers. Reconnecting automatically reloads a recognized dashboard pane
-when its installed code has changed, including dashboards created before version
-tracking existed. Codex and shell panes, pane IDs, layout and working directories
-are preserved; an unchanged dashboard is not restarted.
+or j/k in the dashboard for longer lists. The dashboard displays its running
+guest version and indicates when it needs a restart. Install updates using
+`agent_worker vm upgrade` and request dashboard refresh with
+`agent_worker vm upgrade --restart`. Codex and shell panes, pane IDs, layout and
+working directories are preserved.
 
 The footer's **[p] Poll now** control requests an extra GitHub poll. Click the
 top-right pane to focus it and press `p` (or `P`). An idle worker notices the local
@@ -542,14 +603,10 @@ agent_worker vm ssh 'tail -f ~/.local/state/agent-worker/github/workflow.log'
 agent_worker vm ssh 'tail -f ~/.local/state/agent-worker/github/runs/JOB_ID/codex.log'
 ```
 
-To load logging changes into an already-running worker, upload the updated helpers
-with `vm connect` (or `github check`), then restart the service. Restarting interrupts
-an active task; its retained job is requeued at startup. Prefer restarting between
-tasks:
-
-```bash
-agent_worker github restart-service
-```
+To load updated helpers into the running worker, run
+`agent_worker vm upgrade --restart`. A busy packaged worker finishes its current
+job before restarting. The explicit `github restart-service` command is also
+available for recovery or for restarting between jobs.
 
 Repository allowlisting, manager-only follow-up triggers and GitHub protection
 provide the workflow boundaries. Codex retains the VM's existing full-access mode;
@@ -561,6 +618,8 @@ Model selection through labels and GitHub webhooks are left for a later version.
 | Command | Purpose |
 | --- | --- |
 | `agent_worker upgrade` | Upgrade the host's pipx-managed application without pip caching |
+| `agent_worker version` | Inspect host, bundled guest, running components and Codex CLI |
+| `agent_worker vm upgrade [--force] [--restart]` | Verify, install and activate the guest, optionally refresh components |
 | `agent_worker vm create [--recreate]` | Unattended installation and first-boot provisioning |
 | `agent_worker vm start` | Boot the VM |
 | `agent_worker vm shutdown` | Request graceful shutdown |
@@ -831,15 +890,16 @@ Provisioning resources live in `agent_worker/resources/`:
 - `packages_list`: guest apt package names; blank lines and `#` comments are accepted.
 - `host_packages_list`: Arch host package names, using the same format.
 - `default_network.xml`: fallback NAT network definition when the host has no system-provided definition.
-- `tmux.conf` and `tmux.conf.local`: installed at creation and refreshed on connect.
+- `tmux.conf` and `tmux.conf.local`: installed at creation; existing guest configuration is preserved.
 - `codex.config.toml`: Codex defaults with `sandbox_mode = "danger-full-access"`
   and `approval_policy = "never"` inside the disposable guest.
 
 To customize an installed package's provisioning resources, copy these six files
 into your own directory and pass `--resource-dir /path/to/resources`. Host packages
 and the network definition are used during creation. The guest package list applies
-to creation or guest setup. Codex configuration updates preserve
-unrelated settings and authentication. New sessions launch Codex with full access;
+to creation or guest setup. Existing guest configuration files and authentication
+are retained on upgrade. Edit the guest's `~/.tmux.conf.local` and
+`~/.codex/config.toml` directly to customize an existing VM. New sessions launch Codex with full access;
 already running sessions retain their active settings.
 
 Creation refuses to replace an existing VM unless `--recreate` is given:
@@ -855,8 +915,8 @@ this Python package installed; normal creation requires no separate repair step.
 
 ## Persistent tmux workspace
 
-`agent_worker vm connect` uploads standalone Python helpers and resources to
-`~/.local/lib/agent-worker` inside the guest. It creates `agent-workspace` with Codex
+`agent_worker vm connect` launches the installed guest entry point. It creates
+`agent-workspace` with Codex
 on the left (70%), a curses dashboard at the upper right, and a shell below it.
 The dashboard polls CPU, memory, disk and Codex rate limits every ten seconds,
 with utilization bars and a clock that ticks every second. Up/Down or `j`/`k`
@@ -865,10 +925,10 @@ quotas or authentication errors do not stop the dashboard.
 
 Reconnecting preserves running panes and Codex. An existing user-created tmux
 session is respected when the managed workspace does not yet exist. Concurrent
-connections serialize workspace creation. Tmux configs are copied and reloaded
-on every connection, replacing the guest's `.tmux.conf` and `.tmux.conf.local`;
-make persistent edits in the resource files. Existing guests install tmux using
-passwordless sudo if needed.
+connections serialize workspace creation. Tmux configuration files are initialized
+from guest resources if missing and reloaded on connection. Existing files are
+preserved, so persistent edits can be made in the guest. Existing guests install
+tmux using passwordless sudo if needed.
 
 Use `Ctrl+a`, then an arrow key to move between panes; `Ctrl+a`, then `c` opens
 another window, `Ctrl+h`/`Ctrl+l` switches windows, `z` zooms the current pane,
@@ -978,7 +1038,7 @@ The project follows the initialized template structure:
 ```text
 .github/workflows/       tests.yaml and release-triggered publish.yaml
 agent_worker/         SubcommandApplication, VM modules, py.typed and _version.py
-  guest/                standalone guest helpers
+  guest/                shared helper sources, built into agent_worker_guest
   resources/            application schema, fallback configs and guest resources
 docs/                   Sphinx source, Makefile and Windows make helper
 examples/               executable Python usage example
@@ -1012,8 +1072,23 @@ Each source build automatically updates `dist/agent_worker-latest.tar.gz` to
 point to the newly built archive. The link is relative and is also created in the
 selected output directory when using `--outdir`. Wheel-only builds leave it alone.
 `pyproject.toml` selects a small build hook in `tools/_build_backend.py`; setuptools and
-Versioneer continue to handle packaging. Package checks and uploads use the
-versioned archives, excluding the local `latest` alias.
+Versioneer continue to handle packaging. The hook builds the guest wheel for
+regular and editable host wheels. Only the host wheel and sdist go into
+`dist/`; the nested guest wheel and manifest are generated under
+`agent_worker/bundled_guest/` (ignored by Git). The sdist includes the shared
+sources and build configuration so a wheel can be built without Git metadata.
+
+Editable installs build the bundled artifact once at installation. After editing
+guest helper sources or defaults, run from the checkout:
+
+```bash
+python -m tools._build_backend
+agent_worker vm upgrade --restart
+```
+
+Alternatively reinstall with `python -m pip install -e .`. The artifact is never
+rebuilt by routine CLI commands. Package checks and uploads use the versioned
+host archives, excluding the local `latest` alias.
 
 Versioneer computes the version from Git tags/revisions for source checkouts,
 sdists, wheels, archives and frozen executables. Release by tagging a version

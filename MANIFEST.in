@@ -17,3 +17,5 @@ graft tests
 prune docs/build
 recursive-exclude * __pycache__
 recursive-exclude * *.py[co]
+include tools/guest_setup.py
+prune agent_worker/bundled_guest
