@@ -34,6 +34,7 @@ def token_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture
 def api_server() -> Iterator[tuple[str, list[tuple[str, str, Any, str | None]]]]:
     requests: list[tuple[str, str, Any, str | None]] = []
+    assignees = [{"login": "manager"}]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args: Any) -> None:
@@ -68,6 +69,9 @@ def api_server() -> Iterator[tuple[str, list[tuple[str, str, Any, str | None]]]]
             elif path in ("/repos/owner/project/issues/1", "/repos/owner/project/issues/2"):
                 number = int(path.rsplit("/", 1)[1])
                 result = {"id": number, "number": number, "url": repo_url + f"/issues/{number}", "state": "open", "title": "Task"}
+            elif path == "/repos/owner/project/issues/2/assignees" and self.command == "POST":
+                assignees.extend({"login": login} for login in data["assignees"] if {"login": login} not in assignees)
+                result, status = {"id": 2, "number": 2, "assignees": assignees}, 201
             elif path == "/repos/owner/project/issues/2/timeline":
                 result = [{"id": 77, "event": "review_requested", "requested_reviewer": {"login": "developer"}}]
             elif path == "/repos/owner/project/commits/" + "a" * 40:
@@ -81,7 +85,7 @@ def api_server() -> Iterator[tuple[str, list[tuple[str, str, Any, str | None]]]]
                 else:
                     result, status = dict(data, number=2, url=repo_url + "/pulls/2"), 201
             elif path == "/repos/owner/project/pulls/2":
-                result = {"number": 2, "url": repo_url + "/pulls/2", "title": "Human PR", "head": {"sha": "a" * 40}}
+                result = {"number": 2, "url": repo_url + "/pulls/2", "title": "Human PR", "head": {"sha": "a" * 40}, "assignees": assignees}
             elif path.endswith("/requested_reviewers"):
                 result = {}
             elif path == "/user/repository_invitations":
@@ -154,6 +158,8 @@ def test_real_pygithub_pagination_and_workflow_operations(api_server: Any) -> No
         pull = github.api("repos/owner/project/pulls", "POST", {"title": "Feature", "body": "Closes #1", "head": "agent-worker/issue-1", "base": "main"})
         assert pull["number"] == 2
         github.api("repos/owner/project/pulls/2/requested_reviewers", "POST", {"reviewers": ["manager"]})
+        github.api("repos/owner/project/issues/2/assignees", "POST", {"assignees": ["developer"]})
+        assert github.api("repos/owner/project/pulls/2")["assignees"] == [{"login": "manager"}, {"login": "developer"}]
         assert github.api("repos/owner/project/collaborators/manager/permission")["permission"] == "admin"
         github.api("repos/owner/project/collaborators/developer", "PUT", {"permission": "push"})
         assert github.items("user/repository_invitations")[0]["id"] == 7

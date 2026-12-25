@@ -138,7 +138,7 @@ You are the project manager and use your personal GitHub account. The developer
 uses a separate machine account authenticated **inside the VM**. Issues and PRs
 hold the conversation and development history; you review and merge the work.
 
-The Python worker uses PyGithub and polls registered repositories every 60 seconds,
+The Python worker uses PyGithub and checks the global assigned-issues feed every 10 seconds by default,
 queues open issues assigned to the developer, and runs one unattended `codex exec`
 turn at a time. Polling and queue management do not use AI. Manager replies on an
 issue, PR comments, inline review comments and submitted “Request changes” reviews
@@ -309,7 +309,11 @@ separate guest directory, `~/workspace-github/OWNER/REPO/issue-N`, and works on
 `agent-worker/issue-N`. These checkouts are independent of host-mounted projects.
 If clarification is needed, it posts a question on the issue and waits for your
 reply. Otherwise it commits and pushes the feature branch, opens a PR linked with
-`Closes #N`, requests you as reviewer, and links the PR from the issue.
+`Closes #N`, requests you as reviewer, and links the PR from the issue. It
+adds the developer as a PR assignee for fast feedback discovery, preserving
+any existing assignees. Startup and periodic reconciliation backfill this
+assignment on eligible open workflow PRs. Assignment failures are logged and
+retried during reconciliation independently of publication.
 
 Reply on the issue or PR, add inline review comments, or submit a review requesting
 changes to queue follow-up work on the same branch and PR. A published inline
@@ -429,14 +433,23 @@ Configuration is `~/.config/agent-worker/github.json`.
 
 The default responsibility interval is 10 seconds. Global assigned-issue discovery
 checks the registered repository allowlist, issue assignees and agent labels on
-that schedule. Label changes are detected even when GitHub sends no notification.
+that schedule. The same paginated feed includes assigned PRs. A first observation
+or a change to either `updated_at` or the discussion comment count triggers a
+targeted investigation of the issue or PR. Workflow PR changes are routed to
+the owning issue and inherit its agent label and eligibility. PR assignment
+alone grants no review request or development responsibility. A PR that
+disappears from the feed is checked for unassignment, closure or merge.
+Label changes and feedback are detected on the regular poll even when GitHub
+sends no notification, provided the feed reflects the activity.
 Notifications are polled independently, with the effective interval equal to the
 configured interval or GitHub's `X-Poll-Interval` minimum, whichever is greater.
 The worker never marks notifications as read or otherwise changes shared
 notification state.
 
-Only new responsibilities and relevant activity trigger targeted context
-collection. The existing manager-feedback fingerprint decides whether to queue a
+Feed changes, new responsibilities and relevant notifications trigger targeted context
+collection. Issue and PR changes are coalesced with notifications and reconciliation
+so the owning issue's context is collected at most once per cycle. The existing
+manager-feedback fingerprint decides whether to queue a
 new job. Full reconciliation runs at startup and every 10 minutes by default to
 recover missed notifications, review requests, lifecycle and assignment changes.
 New runnable work takes priority over an unrelated reconciliation scan. The
@@ -444,9 +457,13 @@ worker remains serial with Codex execution and resumes due discovery when a task
 finishes.
 
 The queue database retains notification thread versions, an overlapping UTC
-cursor, pending investigations, responsibilities and discovered issue-to-PR
-associations across restarts. A failed or partial discovery does not replace the
-last complete responsibility set. Conditional HTTP requests reuse cached pages
+cursor, pending investigations, responsibilities, issue and PR observation
+baselines, and discovered issue-to-PR associations across restarts. Existing
+databases gain the observation table in place. First observations use the
+existing job fingerprints to avoid rerunning completed work. Failed or partial
+discovery preserves the last complete responsibility and observation sets.
+Observation changes and their investigation targets are committed together.
+Conditional HTTP requests reuse cached pages
 for the same authenticated client and query. The worker uses ETags and, when an
 ETag is unavailable, Last-Modified. Changed notification `since` parameters
 require a new cache baseline. HTTP 304 responses do not consume primary quota.
@@ -463,7 +480,8 @@ upgrade until reconfigured. The new defaults are 10, 600 and 60 respectively.
 
 The dashboard shows the instance ID and both discovery intervals. Workflow logs
 include discovery and context collection durations, eligible and changed resource
-counts, HTTP 304 counts, queued jobs, full reconciliation timing and the most
+counts, targeted issue collections, PR assignment failures, HTTP 304 counts,
+queued jobs, full reconciliation timing and the most
 recent successful reconciliation. Task logs identify cloning/synchronization,
 Codex start/end, result reuse, pre-publication checks, questions, commits, pushes
 and reviewer requests. Long-running tasks emit an activity message once a minute.
